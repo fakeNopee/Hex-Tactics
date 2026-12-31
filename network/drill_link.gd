@@ -3,6 +3,7 @@ extends RefCounted
 ## One admitted guest. Only the opt-in online route can contact a relay.
 const Route := preload("res://network/drill_route.gd")
 const Invite := preload("res://network/drill_invite.gd")
+const Rules := preload("res://simulation/match.gd")
 const ADDRESS := "127.0.0.1"
 const LOCAL_PORT := 38471
 const DTLS_PORT := 38472
@@ -32,6 +33,7 @@ var _candidates: Dictionary[ENetPacketPeer, int] = {}
 var _hello := PackedByteArray()
 var _deadline := 0
 var _attempts := 0
+var crossings := false
 
 ## The first application packet is fixed bytes, never a decoded Variant.
 ## The protocol, mode, build, rules and fixture must agree before admission.
@@ -61,10 +63,12 @@ func start(hosting: bool, code: String, secure: bool, port: int, protocol: int, 
 	elif code.is_empty() or code.length() > 64:
 		_fail("Invalid local code")
 		return
-	var fixture := FileAccess.get_sha256("res://data/drill.json")
-	if fixture.is_empty():
+	var fixture := FileAccess.get_sha256(Rules.BASE_DATA)
+	var layout := FileAccess.get_sha256(Rules.CROSSINGS_DATA) if crossings else "ridge"
+	if fixture.is_empty() or layout.is_empty():
 		_fail("Missing drill data")
 		return
+	fixture += "/"+layout
 	var build: String = ProjectSettings.get_setting("application/config/version")
 	_hello = hello(protocol,secure,build,rules,fixture,ticket.secret if secure else code.to_utf8_buffer(),
 		route.endpoint if online else "")
@@ -133,9 +137,13 @@ func _fail(reason: String) -> void:
 	close()
 	stopped.emit(reason)
 
-func send(data: PackedByteArray) -> bool:
+func send(data: PackedByteArray,immediate: bool = false) -> bool:
 	if _remote and _remote.get_state() == ENetPacketPeer.STATE_CONNECTED and data.size() <= MAX_BYTES:
 		if _remote.send(0,data,ENetPacketPeer.FLAG_RELIABLE) == OK:
+			if immediate:
+				_net.flush()
+				if _route:
+					_route.flush()
 			return true
 	_fail("Connection lost")
 	return false

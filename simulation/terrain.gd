@@ -5,7 +5,8 @@ extends RefCounted
 const ROAD := 1
 const CLIFF := 2
 const LEVELS := ["Valley","Plains","Hills","Highlands","Mountains"]
-const GROUND := {"open":"Open ground","forest":"Light forest","rock":"Rocky ground"}
+const GROUND := {"open":"Open ground","forest":"Light forest","rock":"Rocky ground",
+	"river":"River","bridge":"Bridge","ford":"Infantry ford","buildings":"Buildings"}
 enum Obstacle { CLEAR, LIGHT, DENSE, GROUND }
 
 class Cell:
@@ -13,10 +14,29 @@ class Cell:
 	var level := 1
 	var dense := false
 	var road := false
+	var zone := ""
+	var spawn := -1
+	var deployment := -1
+
+	func paint(patch: Dictionary) -> void:
+		ground = patch.ground
+		level = int(patch.level)
+		dense = ground=="forest" and patch.get("dense",false)
+
+	func water() -> bool:
+		return ground in ["river","bridge","ford"]
 
 var cells: Dictionary[Vector2i,Cell] = {}
 var edges: Dictionary[Vector4i,int] = {}
+var income: Dictionary[String,int] = {}
+var spawns: Array[Vector2i] = [Vector2i.ZERO,Vector2i.ZERO]
+var homes: Array[String] = ["",""]
 var preset: Dictionary
+
+## The study staggers odd rows away from the equator in opposite
+## directions. Every cell, including the outermost columns, has a twin.
+func row_shift(r: int) -> int:
+	return ceili(r/2.0) if r>0 and preset.has("north") else floori(r/2.0)
 
 func _init(data: Dictionary, width: int, height: int) -> void:
 	preset = data
@@ -24,22 +44,41 @@ func _init(data: Dictionary, width: int, height: int) -> void:
 		var r := y - floori(height/2.0)
 		var prev := Vector2i.ZERO
 		for x in range(width):
-			var p := Vector2i(x - floori(width/2.0) - floori(r/2.0),r)
+			var p := Vector2i(x - floori(width/2.0) - row_shift(r),r)
 			cells[p] = Cell.new()
+			if preset.has("north"):
+				var row: String = preset.north[y if r<=0 else height-1-y]
+				cells[p].paint(preset.palette[row[x if r<=0 else width-1-x]])
 			if preset.center_road and r == 0 and x > 0:
 				_connect(prev,p,ROAD)
 			prev = p
 	# Mirror the map around the axial origin just like the second army.
 	for signum: int in ([1,-1] if preset.mirror else [1]):
+		if preset.has("zones"):
+			_paint_areas(signum)
 		for patch: Dictionary in preset.patches:
 			for coords: Array in patch.hexes:
 				var p := Vector2i(int(coords[0]),int(coords[1]))*signum
 				if cells.has(p):
-					cells[p].ground = patch.ground
-					cells[p].level = int(patch.level)
-					cells[p].dense = patch.ground=="forest" and patch.get("dense",false)
+					cells[p].paint(patch)
 		_chains(preset.roads,ROAD,signum)
 		_chains(preset.cliffs,CLIFF,signum)
+
+## Public geography only. The runs are [row, first q, last q] inclusive.
+func _paint_areas(signum: int) -> void:
+	var side := int(signum<0)
+	for area: Dictionary in preset.zones:
+		income[area.names[side]] = int(area.income)
+		for run: Array in area.runs:
+			for q in range(int(run[1]),int(run[2])+1):
+				cells[Vector2i(q,int(run[0]))*signum].zone = area.names[side]
+	for run: Array in preset.deployment:
+		for q in range(int(run[1]),int(run[2])+1):
+			cells[Vector2i(q,int(run[0]))*signum].deployment = side
+	spawns[side] = Vector2i(int(preset.spawn[0]),int(preset.spawn[1]))*signum
+	var spawn := cells[spawns[side]]
+	spawn.spawn = side
+	homes[side] = spawn.zone
 
 static func key(a: Vector2i,b: Vector2i) -> Vector4i:
 	return Vector4i(a.x,a.y,b.x,b.y) if a < b else Vector4i(b.x,b.y,a.x,a.y)
@@ -68,10 +107,35 @@ func _chains(chains: Array, flag: int, signum: int) -> void:
 func flags(a: Vector2i,b: Vector2i) -> int:
 	return edges.get(key(a,b),0)
 
+func entry_error(p: Vector2i,mobility: String) -> String:
+	var ground := cells[p].ground
+	if ground=="river":
+		return "River blocks movement"
+	if ground=="ford" and mobility!="foot":
+		return "Infantry only at ford"
+	return ""
+
+## Both ends of a bridge are on its east-west road. Check the source
+## as well as the destination, including reverse travel and either swap leg.
+func crossing_error(a: Vector2i,b: Vector2i,mobility: String) -> String:
+	var edge := flags(a,b)
+	if edge & CLIFF:
+		return "Cliff blocks movement"
+	var error := entry_error(b,mobility)
+	if error!="":
+		return error
+	if cells[a].ground=="bridge" or cells[b].ground=="bridge":
+		if a.y!=b.y or (edge & ROAD)==0:
+			return "Use the bridge road"
+	return entry_error(a,mobility)
+
 func describe(p: Vector2i) -> String:
 	var cell := cells[p]
 	var ground: String = "Dense forest" if cell.dense else GROUND[cell.ground]
-	return "%s%s   /   %s %d" % [ground," + road" if cell.road else "",LEVELS[cell.level],cell.level]
+	var detail := "%s%s   /   %s %d" % [ground," + road" if cell.road else "",LEVELS[cell.level],cell.level]
+	if cell.zone!="":
+		detail += "   /   "+cell.zone+(" spawn" if cell.spawn>=0 else " zone")
+	return detail
 
 static func distance(a: Vector2i,b: Vector2i) -> int:
 	var d := a-b
@@ -97,7 +161,7 @@ class Trace:
 	var spans: Array[Span] = []
 	var first_block: Span
 	var hit_fraction := 1.0 # Display only, after resolving obstruction.
-	var budget := -1 # Unlimited ground-only inspection.
+	var budget := -1 # No observer range limit.
 	var cost := 0
 	var light_extra := 0
 	var dense_count := 0
@@ -188,6 +252,14 @@ func prepare_vision(max_base: int) -> void:
 			_geometry(Vector2i(q,r),true)
 
 func sightline(a: Vector2i,b: Vector2i,base_vision: int = -1) -> Trace:
+	return _trace(a,b,base_vision,base_vision>=0)
+
+## Direct fire checks ridges and dense canopy. A spotter can supply
+## detection beyond the shooter's vision, so range belongs to the gun.
+func firing_line(a: Vector2i,b: Vector2i) -> Trace:
+	return _trace(a,b,-1,true)
+
+func _trace(a: Vector2i,b: Vector2i,base_vision: int,forest: bool) -> Trace:
 	if not cells.has(a) or not cells.has(b):
 		return null
 	var trace := Trace.new()
@@ -195,7 +267,7 @@ func sightline(a: Vector2i,b: Vector2i,base_vision: int = -1) -> Trace:
 	trace.finish = b
 	if base_vision >= 0:
 		trace.budget = vision_range(a,base_vision)
-	_scan(a,b,trace.budget,trace)
+	_scan(a,b,trace.budget,trace,forest)
 	return trace
 
 static func _obstacle(cell: Cell,ray: int,ticks: int,canopy: int) -> Obstacle:
@@ -208,11 +280,11 @@ static func _obstacle(cell: Cell,ray: int,ticks: int,canopy: int) -> Obstacle:
 
 ## Use the same scan for the range overlay and detailed profile. Only
 ## the inspector needs a full list of spans beyond the first obstruction.
-func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null) -> bool:
+func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool = true) -> bool:
 	var path := _geometry(b-a)
 	var both := bool(preset.sight.edge_requires_both)
 	var eye := roundi(float(preset.sight.eye_height)*100)
-	var canopy := roundi(float(preset.sight.canopy_height)*100) if budget>=0 else 0
+	var canopy := roundi(float(preset.sight.canopy_height)*100) if forest else 0
 	var slope := (cells[b].level-cells[a].level)*100
 	var origin := cells[a].level*100+eye
 	var steps := distance(a,b)
@@ -232,6 +304,10 @@ func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null) -> bool:
 		var p := a+crossing.offsets[0]
 		var other := a+crossing.offsets[1] if crossing.offsets.size()==2 else p
 		if not cells.has(p):
+			# A ray between staggered edge cells can briefly leave the
+			# board. Keep the full distance, but there is no terrain here.
+			if not cells.has(other):
+				continue
 			p = other
 		if not cells.has(other):
 			other = p

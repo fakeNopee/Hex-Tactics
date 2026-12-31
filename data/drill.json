@@ -2,22 +2,49 @@
   "columns": 31, "rows": 31,
   "road_cost": 1, "reverse_extra": 1, "turn_cost": 1, "swap_extra": 2,
   "roster": [
-    {"code":"MBT", "name":"Main battle tank", "mp":8, "hp":10, "vision":7, "mobility":"tracks", "vehicle":true, "offset":[-4,0]},
-    {"code":"REC", "name":"Recon vehicle", "mp":12, "hp":5, "vision":10, "mobility":"wheels", "vehicle":true, "offset":[-3,-3]},
-    {"code":"INF", "name":"Rifle squad", "mp":5, "hp":10, "vision":6, "mobility":"foot", "vehicle":false, "offset":[-4,2]},
-    {"code":"CMD", "name":"Command vehicle", "mp":8, "hp":5, "vision":5, "mobility":"wheels", "vehicle":true, "offset":[-6,-1]}
+    {"code":"MBT", "price":80, "name":"Main battle tank", "mp":8, "hp":10, "vision":7, "optics":2, "stealth":1, "mobility":"tracks", "vehicle":true, "armor":{"front":20,"side":10,"rear":5,"top":3}, "offset":[-4,0]},
+    {"code":"REC", "price":25, "name":"Recon vehicle", "mp":12, "hp":5, "vision":10, "optics":5, "stealth":2, "mobility":"wheels", "vehicle":true, "armor":{"front":2,"side":1,"rear":0,"top":0}, "offset":[-3,-3]},
+    {"code":"INF", "price":15, "name":"Rifle squad", "mp":5, "hp":10, "vision":6, "optics":3, "stealth":3, "mobility":"foot", "vehicle":false, "offset":[-4,2]},
+    {"code":"CMD", "price":30, "name":"Command vehicle", "mp":8, "hp":5, "vision":5, "optics":2, "stealth":4, "mobility":"wheels", "vehicle":true, "armor":{"front":1,"side":1,"rear":0,"top":0}, "offset":[-6,-1]}
   ],
+  "reinforcements": [
+    {"code":"ATGM", "price":35, "name":"ATGM squad", "mp":5, "hp":5, "vision":7, "optics":4, "stealth":4, "mobility":"foot", "vehicle":false, "reserve_only":true},
+    {"code":"SCT", "price":25, "name":"Recon infantry", "mp":6, "hp":4, "vision":9, "optics":5, "stealth":5, "mobility":"foot", "vehicle":false, "reserve_only":true}
+  ],
+  "suppressed_rifles":{"min_range":1,"max_range":3,"penetration":0,"cap":0,"infantry":2,"cover_percent":100,"signature":1},
+  "atgm": {
+    "missile":{"min_range":3,"max_range":10,"penetration":23,"cap":12,"infantry":1,"cover_percent":100,"signature":4,"cooldown":1},
+    "rifles":{"min_range":1,"max_range":2,"penetration":0,"cap":0,"infantry":2,"cover_percent":100,"signature":2}
+  },
+  "detection": {"base":4, "light":1, "dense":2, "road_reduction":1},
+  "tank_gun": {
+    "min_range":1, "max_range":8, "level_height":20, "hex_spacing":100,
+    "elevation_percent":40, "depression_percent":20, "cooldown":1,
+    "ap":{"penetration":17,"bonus_interval":2,"cap":10,"infantry":1,"cover_percent":100,"signature":5},
+    "he":{"penetration":3,"cap":5,"infantry":6,"cover_percent":50,"signature":5},
+    "mg":{"min_range":1,"max_range":4,"penetration":2,"cap":2,"infantry":3,"cover_percent":100,"signature":3}
+  },
+  "squad": {
+    "rifles":{"min_range":1,"max_range":3,"penetration":0,"cap":0,"infantry":3,"cover_percent":100,"signature":2},
+    "light_at":{"min_range":1,"max_range":2,"penetration":11,"cap":7,"infantry":1,"cover_percent":100,"signature":4}
+  },
+  "damage":{"rounding":"nearest","per_weapon":false},
   "terrain": {
     "name": "Ridge Pass",
     "seed": 1872,
+    "cover": {
+      "vehicle":{"open":0,"rock":20,"forest":20,"dense":30,"buildings":20,"bridge":0,"ford":0},
+      "infantry":{"open":0,"rock":40,"forest":40,"dense":60,"buildings":40,"bridge":0,"ford":0},
+      "road_reduction":10
+    },
     "sight": {
       "eye_height":0.50, "edge_requires_both":true, "bonus_per_level":1,
       "canopy_height":1.50, "light_cost":1, "dense_depth":2
     },
     "costs": {
-      "tracks": {"open":2, "forest":4, "rock":3, "uphill":1},
-      "wheels": {"open":3, "forest":6, "rock":4, "uphill":2},
-      "foot":   {"open":2, "forest":2, "rock":3, "uphill":1}
+      "tracks": {"open":2, "forest":4, "rock":3, "buildings":3, "uphill":1},
+      "wheels": {"open":3, "forest":6, "rock":4, "buildings":4, "uphill":2},
+      "foot":   {"open":2, "forest":2, "rock":3, "buildings":3, "ford":3, "uphill":1}
     },
     "mirror": true,
     "patches": [

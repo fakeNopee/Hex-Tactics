@@ -1,11 +1,35 @@
 extends Node3D
 
 const Rules := preload("res://simulation/match.gd")
+const Battle := preload("res://simulation/tank_battle.gd")
+const Gun := preload("res://simulation/tank_aim.gd")
+const Volley := Gun.Volley
+const WEAPON_KEYS := {"Auto":Volley.Weapon.AUTO,"AP":Volley.Weapon.AP,"HE":Volley.Weapon.HE,
+	"MG":Volley.Weapon.MG,"Rifles":Volley.Weapon.RIFLES,"Light AT":Volley.Weapon.LIGHT_AT,
+	"Missile":Volley.Weapon.MISSILE}
+const WEAPON_SHORTCUTS := {
+	"MBT":["Auto","AP","HE","MG"], "INF":["Auto","Rifles","MG","Light AT"], "REC":["Auto","MG"],
+	"ATGM":["Auto","Missile","Rifles"], "SCT":["Auto","Rifles"]
+}
+const FogDrill := preload("res://simulation/fog_drill.gd")
 const Session := preload("res://network/drill_session.gd")
 const Route := Session.Link.Route
 const Field := preload("res://view/field.gd")
 const Overlay := preload("res://view/hud.gd")
-var game := Rules.new()
+const DeckPanel := preload("res://view/deck_panel.gd")
+var deck_panel: DeckPanel
+var _blue_cards: Array = []
+const Plan := Session.Plan
+const Edit := Plan.Edit
+var _local_picks: Array = []
+var _blue_army: Dictionary = {}
+var deploy_fog := false
+var deploy_card := -1
+var deploy_unit := -1
+var _deploy_focus := Rules.NONE
+var _local_decks := false
+var crossings := "--ridge-pass" not in OS.get_cmdline_user_args()
+var game: Rules
 var field := Field.new()
 var cam := Camera3D.new()
 var hud := Overlay.new()
@@ -26,6 +50,12 @@ var sight_mode := false
 var sight_from := Rules.NONE
 var sight_pin := Rules.NONE
 var sight: Rules.Terrain.Trace
+var aim: Gun
+var aim_check: Gun.Check
+var fire_order: Dictionary = {}
+var recruiting := false
+var recruit_index := -1
+var recruit_spawn := 0
 var observer := 0
 var vision: Dictionary[Vector2i,bool] = {}
 var dragging := false
@@ -38,6 +68,9 @@ var diagnostics := false
 var held_reverse := false
 
 var session: Session
+var network_fog := false
+var fog: FogDrill
+var passing := false
 var local_game: Rules
 var local_selection := -1
 var entering_code := false
@@ -51,6 +84,15 @@ var host_address := ""
 var invite_seconds := 0
 
 func _ready() -> void:
+	if crossings:
+		var settings := Rules.fixture(true)
+		var starter := Rules.Deck.starter(settings.roster)
+		_local_picks = [starter,starter.duplicate()]
+		game = Plan.new(settings,0,starter)
+		selected = -1
+		deploy_card = (game as Plan).command
+	else:
+		game = Battle.new(Rules.fixture())
 	add_child(field)
 	field.build(game)
 	_prepare_vision()
@@ -88,6 +130,7 @@ func _ready() -> void:
 	reset_camera()
 	refresh()
 	var args := OS.get_cmdline_user_args()
+	network_fog = "--fog" in args
 	var address := OS.get_environment("HEX_PLAYIT_ADDRESS")
 	OS.unset_environment("HEX_PLAYIT_ADDRESS")
 	if Route.valid_endpoint(address):
@@ -107,7 +150,7 @@ func _exit_tree() -> void:
 		session.close()
 
 func start_session(seat: int, code: String, secure: bool = false, online: bool = false) -> void:
-	if session:
+	if session or fog:
 		return
 	copied_invite = false
 	_clear_online()
@@ -117,7 +160,9 @@ func start_session(seat: int, code: String, secure: bool = false, online: bool =
 	join_code = ""
 	help = true
 	choose(-1)
-	session = Session.new(seat)
+	session = Session.new(seat,network_fog,crossings)
+	session.lobby_changed.connect(_on_lobby)
+	session.deployment_changed.connect(_on_deployment)
 	session.updated.connect(_on_snapshot)
 	session.rejected.connect(_on_rejected)
 	session.stopped.connect(_on_stopped)
@@ -156,6 +201,7 @@ func preview_online(value: String) -> void:
 func _replace_board(state: Rules) -> void:
 	set_sight(false)
 	game = state
+	field.hide()
 	field.queue_free()
 	field = Field.new()
 	add_child(field)
@@ -165,30 +211,308 @@ func _replace_board(state: Rules) -> void:
 	hud.markers.clear()
 	hover = Rules.NONE
 
+func _show_deck(settings: Dictionary,seat: int,with_fog: bool) -> void:
+	deck_panel = DeckPanel.new(settings,seat,session!=null,with_fog)
+	add_child(deck_panel)
+	help = false
+	dragging = false
+	hud.buttons.clear()
+	hud.queue_redraw()
+
+func _close_deck() -> void:
+	if deck_panel:
+		deck_panel.queue_free()
+		deck_panel = null
+		hud.buttons.clear()
+		hud.queue_redraw()
+
+func _on_lobby() -> void:
+	if not deck_panel:
+		_show_deck(session.view.config,session.seat,session.fog)
+	deck_panel.locked = session.locked
+	deck_panel.other_ready = session.other_ready
+	hud.queue_redraw()
+
+func _deck_action(key: String) -> void:
+	if key=="Leave" and session:
+		leave_session()
+		return
+	if key=="Cancel" and not session:
+		_blue_cards = []
+		_close_deck()
+		return
+	if deck_panel.handoff:
+		if key=="Ready":
+			deck_panel.handoff = false
+			hud.buttons.clear()
+			hud.queue_redraw()
+		return
+	if key!="Lock deck":
+		deck_panel.edit(key)
+		hud.queue_redraw()
+		return
+	if not Rules.Deck.error(deck_panel.roster,deck_panel.cards).is_empty():
+		return
+	if session:
+		session.lock_deck(deck_panel.cards)
+		return
+	var cards := deck_panel.cards.duplicate()
+	var with_fog := deck_panel.fog
+	_close_deck()
+	if _blue_cards.is_empty():
+		_blue_cards = cards
+		_show_deck(game.config,1,with_fog)
+		deck_panel.handoff = true
+		return
+	var picks := [_blue_cards,cards]
+	_blue_cards = []
+	_local_setup(picks,with_fog)
+	_pass_screen()
+
+func _local_setup(picks: Array = [],with_fog: bool = false) -> void:
+	var settings := Rules.fixture(true)
+	var starter := Rules.Deck.starter(settings.roster)
+	_local_picks = [starter,starter.duplicate()] if picks.is_empty() else picks
+	_blue_army = {}
+	fog = null
+	_local_decks = false
+	deploy_fog = with_fog
+	_show_plan(Plan.new(settings,0,_local_picks[0]))
+
+func _show_plan(plan: Plan) -> void:
+	_close_deck()
+	help = false
+	diagnostics = false
+	deploy_card = plan.command
+	deploy_unit = -1
+	_deploy_focus = Rules.NONE
+	hud.buttons.clear()
+	_replace_board(plan)
+	choose(-1)
+	reset_camera()
+
+func _on_deployment() -> void:
+	if game!=session.plan:
+		_show_plan(session.plan)
+		return
+	if not session.editing:
+		_update_deployment()
+
+func _update_deployment() -> void:
+	if _deploy_focus!=Rules.NONE:
+		deploy_unit = game.occupied.get(_deploy_focus,-1)
+		_deploy_focus = Rules.NONE
+		if deploy_unit>=0:
+			deploy_card = -1
+	if deploy_unit>=0 and not game.units[deploy_unit].has("pos"):
+		deploy_unit = -1
+	refresh()
+
+func _finish_local_plan(plan: Plan) -> void:
+	if plan.team==0:
+		_blue_army = plan.formation
+		_show_plan(Plan.new(Rules.fixture(true),1,_local_picks[1]))
+		_pass_screen()
+		return
+	var armies := [_blue_army,plan.formation]
+	_blue_army = {}
+	var first := randi_range(0,1)
+	var settings := Rules.fixture(true)
+	_local_decks = true
+	if deploy_fog:
+		fog = FogDrill.new(settings,true,_local_picks,armies,first)
+		_replace_board(fog.view())
+	else:
+		_replace_board(Battle.new(settings,true,_local_picks,armies,first))
+	_local_picks = []
+	if finished():
+		choose(-1)
+		field.hide()
+	else:
+		_pass_screen()
+
+func _deploy_edit(kind: int,id: int = -1,p: Vector2i = Rules.NONE) -> void:
+	var plan := game as Plan
+	message = ""
+	_deploy_focus = p
+	var error := session.deploy(kind,id,p) if session else plan.edit(kind,id,p)
+	if game!=plan:
+		return # Last ready or expiry already started play.
+	if error!="":
+		_deploy_focus = Rules.NONE
+		message = error
+	elif not session:
+		if plan.ready:
+			_finish_local_plan(plan)
+			return
+		_update_deployment()
+	hud.queue_redraw()
+
+func _deployment_action(key: String) -> void:
+	var plan := game as Plan
+	if key=="Leave" and session:
+		leave_session()
+		return
+	if session and session.editing:
+		return
+	if key=="Ready" or key=="Unready":
+		_deploy_edit(Edit.UNREADY if plan.ready else Edit.READY)
+		return
+	if plan.ready:
+		return
+	message = ""
+	match key:
+		"Undo": _deploy_edit(Edit.UNDO)
+		"Rotate": _deploy_edit(Edit.TURN,deploy_unit)
+		"Refund": _deploy_edit(Edit.REFUND,deploy_unit)
+		"Restart":
+			if not session:
+				_local_setup()
+		"Controls":
+			if not session and plan.team==0:
+				help = true
+		"Fog drill":
+			if not session and plan.team==0 and plan.occupied.is_empty():
+				deploy_fog = not deploy_fog
+				help = false
+		"Decks":
+			if not session and plan.team==0 and plan.occupied.is_empty():
+				_show_deck(plan.config,0,deploy_fog)
+		"Cancel":
+			deploy_unit = -1
+			deploy_card = -1
+		_:
+			if key in plan.reserves.decks[plan.team]:
+				deploy_card = Rules.Deck.starter(plan.config.roster).find(key)
+				deploy_unit = -1
+	hud.queue_redraw()
+
+func _deployment_input(e: InputEvent) -> void:
+	var plan := game as Plan
+	if e is InputEventKey and e.pressed and not e.echo:
+		match e.keycode:
+			KEY_ENTER,KEY_KP_ENTER: action("Ready")
+			KEY_F1: action("Controls")
+			KEY_ESCAPE: action("Cancel")
+			KEY_Z: action("Undo")
+			KEY_F: action("Rotate")
+			KEY_DELETE,KEY_BACKSPACE: action("Refund")
+			KEY_1,KEY_2,KEY_3,KEY_4,KEY_5,KEY_6:
+				var index: int = e.keycode-KEY_1
+				if index<plan.config.roster.size():
+					action(plan.config.roster[index].code)
+	elif e is InputEventMouseMotion:
+		hover = pick(e.position)
+		hud.queue_redraw()
+	elif e is InputEventMouseButton and e.pressed:
+		if e.button_index==MOUSE_BUTTON_RIGHT:
+			action("Cancel")
+			return
+		if e.button_index!=MOUSE_BUTTON_LEFT:
+			return
+		var button := hud.hit(e.position)
+		if button!="":
+			action(button)
+			return
+		if plan.ready or (session and session.editing):
+			return
+		var p := pick(e.position)
+		var id := hud.unit_hit(e.position,plan.occupied.get(p,-1))
+		if id>=0:
+			deploy_card = -1
+			deploy_unit = id
+			message = ""
+			hud.queue_redraw()
+		elif deploy_card>=0:
+			_deploy_edit(Edit.BUY,deploy_card,p)
+		elif deploy_unit>=0:
+			_deploy_edit(Edit.MOVE,deploy_unit,p)
+
+func _start_fog() -> void:
+	if crossings:
+		_local_setup([],true)
+		return
+	if not fog:
+		local_game = game
+		local_selection = selected
+	fog = FogDrill.new(Rules.fixture(),true)
+	diagnostics = false
+	help = false
+	hud.buttons.clear()
+	_replace_board(fog.view())
+	reset_camera()
+	choose(game.first_available())
+	message = "Try a road move to T16 to test first contact"
+
+func _refresh_fog() -> void:
+	game = fog.view()
+	game.terrain = field.map # Preserve the public sightline cache.
+	hud.markers.clear()
+
+func _pass_screen() -> void:
+	passing = true
+	field.hide()
+	set_sight(false)
+	observer = 0
+	hover = Rules.NONE
+	previous_hex = Rules.NONE
+	start_pixel = Vector2.ZERO
+	pending_repeat = false
+	hud.buttons.clear()
+	choose(-1)
+	reset_camera()
+
+func _take_seat() -> void:
+	passing = false
+	hud.buttons.clear()
+	choose(-1 if game is Plan else game.first_available())
+	field.show()
+
 func _on_snapshot() -> void:
+	_close_deck()
+	if aim:
+		set_sight(false)
+	hud.markers.clear()
 	if session.view.revision == 0:
 		_replace_board(session.view)
+		reset_camera()
 		help = false
 		DisplayServer.window_set_title("Hex Tactics  /  " + ("Blue host" if session.seat == 0 else "Red guest"))
-	if game.team != session.seat:
+	if finished():
+		help = false
+		hud.buttons.clear()
+		if session.fog:
+			field.hide()
+		choose(-1)
+	elif game.team != session.seat:
 		choose(-1)
 	elif game.active >= 0:
 		choose(game.active)
-		message = "Order complete   /   Continue or end turn"
+		message = _contact_stop() if session.view.paused else "Order complete   /   Continue or end turn"
 	else:
-		choose(game.team*game.config.roster.size())
+		choose(game.first_available())
+	if session.view.revision==0 and crossings and not finished():
+		message = "Coin toss   /   "+("Blue" if game.team==0 else "Red")+" moves first"
 
 func _on_rejected(reason: String) -> void:
+	_deploy_focus = Rules.NONE
 	cancel()
 	message = reason
 
 func _on_stopped(reason: String) -> void:
+	_close_deck()
+	recruiting = false
+	if finished():
+		# The other player can leave after receiving the result.
+		hud.queue_redraw()
+		return
 	set_sight(false)
 	choose(-1)
 	message = reason
 	help = true
 
 func leave_session() -> void:
+	_close_deck()
 	var remind := session.online and session.seat == 0
 	session.close()
 	session = null
@@ -197,18 +521,48 @@ func leave_session() -> void:
 	local_game = null
 	help = false
 	choose(local_selection)
+	if game is Plan:
+		deploy_card = (game as Plan).command
+		deploy_unit = -1
+		reset_camera()
 	if remind:
 		message = "Host closed. Disable the playit tunnel."
 	DisplayServer.window_set_title("Hex Tactics")
 
 func input_enabled() -> bool:
-	return not session or (session.live and session.pending == 0 and session.seat == game.team)
+	return not game is Plan and not deck_panel and not passing and not finished() and (not session or (session.live and session.pending == 0 and session.seat == game.team))
+
+func battle() -> Battle:
+	return game as Battle if not session and not fog else null
+
+func combat_enabled() -> bool:
+	if session:
+		return session.live and game==session.view
+	return fog!=null or game is Battle
+
+func finished() -> bool:
+	if session:
+		return game==session.view and session.view.winner>=0
+	if fog:
+		return (game as FogDrill.View).winner>=0
+	var local := battle()
+	return local!=null and local.winner>=0
+
+func showing_fog() -> bool:
+	return fog!=null or (session!=null and session.fog and game==session.view)
+
+func _contact_stop() -> String:
+	var options := "Reroute, aim (G) or end turn" if can_aim() else "Reroute or end turn"
+	return "Enemy on route   /   Stopped at %s   /   %s" % [game.label(game.units[selected].pos),options]
 
 func reset_camera() -> void:
 	center = Vector3.ZERO
 	yaw = 0.0
 	tilt = 58.0
-	zoom = 16.0
+	zoom = 37.0 if crossings else 16.0
+	if game is Plan:
+		center = Field.point(Vector2i(-12,0)*(1-2*game.team))
+		zoom = 17.0
 	update_camera()
 
 func update_camera() -> void:
@@ -244,16 +598,24 @@ func _prepare_vision() -> void:
 func base_vision() -> int:
 	return int(game.config.roster[observer].vision) if observer >= 0 else -1
 
+func can_aim() -> bool:
+	return input_enabled() and Gun.available(game,selected)
+
 func _refresh_vision() -> void:
 	vision = game.terrain.vision_from(sight_from,base_vision())
 	sight = null
 	update_sight()
 	hud.queue_redraw()
 
-## A local inspection can be opened by either seat, even between turns.
-## Keep any unconfirmed route intact and never send inspection input.
-func set_sight(enabled: bool) -> void:
+## Terrain inspection works between turns. Direct fire needs an acting
+## unit. Both previews preserve unconfirmed orders and stay local.
+func set_sight(enabled: bool,aiming: bool = false) -> void:
+	if enabled and aiming and not can_aim():
+		return
 	sight_mode = enabled
+	fire_order = {}
+	aim = null
+	aim_check = null
 	sight_from = Rules.NONE
 	sight_pin = Rules.NONE
 	sight = null
@@ -261,9 +623,15 @@ func set_sight(enabled: bool) -> void:
 	if enabled:
 		dragging = false
 		pending_repeat = false
+		if aiming:
+			aim = Gun.new(game,selected,route,reverse,swapping,facing)
+			sight_from = aim.origin
+			update_sight()
+			hud.queue_redraw()
+			return
 		observer = 0
 		if selected >= 0:
-			observer = selected % game.config.roster.size()
+			observer = game.reserves.types[selected]
 			sight_from = game.units[selected].pos
 			if not route.is_empty() and review.get("error","") == "":
 				sight_from = route.back()
@@ -274,14 +642,25 @@ func update_sight() -> void:
 	var target := sight_pin if sight_pin != Rules.NONE else hover
 	if sight_from == Rules.NONE or target == Rules.NONE or target == sight_from:
 		sight = null
+		aim_check = null
 	elif not sight or sight.start != sight_from or sight.finish != target:
-		sight = game.terrain.sightline(sight_from,target,base_vision())
+		if aim:
+			aim_check = aim.inspect(target)
+			sight = aim_check.trace if aim_check else null
+		else:
+			sight = game.terrain.sightline(sight_from,target,base_vision())
 
 func _inspect(p: Vector2i, button: MouseButton) -> void:
 	if p == Rules.NONE:
 		return
 	hover = p
-	if button == MOUSE_BUTTON_LEFT:
+	if aim:
+		if button not in [MOUSE_BUTTON_LEFT,MOUSE_BUTTON_RIGHT]:
+			return
+		sight_pin = p if p!=sight_pin and p!=sight_from else Rules.NONE
+		if sight_pin==Rules.NONE and aim_check and aim_check.volley:
+			aim_check.volley.choose(Volley.Weapon.AUTO)
+	elif button == MOUSE_BUTTON_LEFT:
 		sight_from = p
 		if sight_pin == p:
 			sight_pin = Rules.NONE
@@ -293,6 +672,8 @@ func _inspect(p: Vector2i, button: MouseButton) -> void:
 	hud.queue_redraw()
 
 func _process(dt: float) -> void:
+	if passing:
+		return
 	if session:
 		session.poll()
 		if session.online and not session.invitation.is_empty():
@@ -300,7 +681,9 @@ func _process(dt: float) -> void:
 			if invite_seconds != seconds:
 				invite_seconds = seconds
 				hud.queue_redraw()
-	if not help:
+	if deck_panel or game is Plan:
+		return
+	if not help and not recruiting and fire_order.is_empty() and not finished():
 		var move := Vector3(float(Input.is_key_pressed(KEY_D))-float(Input.is_key_pressed(KEY_A)),0,float(Input.is_key_pressed(KEY_S))-float(Input.is_key_pressed(KEY_W)))
 		if move != Vector3.ZERO:
 			center += move.normalized().rotated(Vector3.UP,yaw)*dt*zoom*0.7
@@ -311,6 +694,10 @@ func _process(dt: float) -> void:
 func refresh() -> void:
 	for i in range(game.units.size()):
 		var u := game.units[i]
+		field.models[i].visible = u.has("pos")
+		if not u.has("pos"):
+			field.models[i].transform = Transform3D.IDENTITY
+			continue
 		field.models[i].position = field.anchor(u.pos)
 		field.models[i].rotation.y = -u.facing*PI/3
 	reachable = game.search(selected,reverse) if game.can_act(selected) else {}
@@ -383,7 +770,9 @@ func command(kind: String) -> void:
 	if sight_mode or not input_enabled():
 		return
 	var cmd := {"kind":kind}
-	if kind != "end":
+	if kind=="purchase":
+		cmd.merge({"index":recruit_index,"spawn":recruit_spawn})
+	elif kind!="end":
 		cmd.id = selected
 	if kind == "move":
 		cmd.merge({"path":route.duplicate(),"reverse":reverse})
@@ -398,16 +787,32 @@ func command(kind: String) -> void:
 			message = "Waiting for host approval"
 		return
 	cmd.merge({"team":game.team,"revision":game.revision})
-	var error := game.submit(cmd)
+	var error := fog.submit(cmd) if fog else game.submit(cmd)
 	if error != "":
 		message = error
 		hud.queue_redraw()
 		return
-	if kind == "end":
-		choose(game.team*game.config.roster.size())
+	if fog:
+		_refresh_fog()
+		if kind == "end":
+			_pass_screen()
+			return
+		if (game as FogDrill.View).paused:
+			cancel()
+			message = _contact_stop()
+			return
+	if kind=="purchase":
+		choose(game.active)
+		message = "Reinforcement ready   /   Move or end turn" if not can_aim() else "Ready   /   Move, aim or end turn"
+	elif kind == "end":
+		if _local_decks:
+			_pass_screen()
+		else:
+			choose(game.first_available())
 	else:
 		cancel()
-		message = "Order complete   /   Continue or end turn"
+		if not combat_enabled() or not can_aim():
+			message = "Order complete   /   Continue or end turn"
 
 func confirm() -> void:
 	if not review.is_empty() and not review.error.is_empty():
@@ -419,11 +824,154 @@ func confirm() -> void:
 	elif not route.is_empty():
 		command("move")
 
-func action(key: String) -> void:
-	if key == "Sight" and not help:
-		set_sight(not sight_mode)
+func pinned_volley() -> Volley:
+	return aim_check.volley if aim_check and sight_pin!=Rules.NONE else null
+
+func fire_available() -> bool:
+	var hit := pinned_volley()
+	return combat_enabled() and input_enabled() and hit!=null and hit.damage>0 \
+		and not has_pending_move() and not aim.planned
+
+func has_pending_move() -> bool:
+	return not route.is_empty() or swapping>=0 or facing>=0
+
+func _prepare_fire() -> void:
+	if not fire_available():
 		return
-	if sight_mode and key == "Observer":
+	var hit := pinned_volley()
+	fire_order = {"kind":"attack","team":game.team,"revision":game.revision,"id":selected,
+		"target":game.occupied[sight_pin]}
+	fire_order.merge(hit.selection())
+	hud.buttons.clear()
+	hud.queue_redraw()
+
+func _confirm_fire() -> void:
+	if not combat_enabled() or not input_enabled() or fire_order.is_empty():
+		return
+	if session:
+		var order := fire_order
+		set_sight(false)
+		hud.buttons.clear()
+		hover = Rules.NONE
+		if order.revision!=game.revision or order.team!=game.team:
+			_on_rejected("Stale order")
+			return
+		# The session supplies the seat, request ID and current revision.
+		order.erase("team")
+		order.erase("revision")
+		session.submit(order)
+		if session.pending!=0:
+			message = "Waiting for host approval"
+		return
+	var error := fog.submit(fire_order) if fog else game.submit(fire_order)
+	set_sight(false)
+	hud.buttons.clear()
+	hud.markers.clear()
+	hover = Rules.NONE
+	if fog:
+		_refresh_fog()
+		if error.is_empty():
+			if not finished():
+				_pass_screen()
+				return
+			field.hide() # Both players can read the result without seeing a private board.
+	if not fog and _local_decks and error.is_empty() and not finished():
+		_pass_screen()
+		return
+	choose(game.first_available())
+	if not error.is_empty():
+		message = error
+
+func _open_recruitment() -> void:
+	if game.economy.is_empty() or not input_enabled() or help or sight_mode:
+		return
+	if has_pending_move() or dragging or rotate_mode:
+		message = "Confirm or cancel the preview first"
+		hud.queue_redraw()
+		return
+	recruiting = true
+	recruit_index = -1
+	recruit_spawn = game.team
+	for side: int in [game.team,1-game.team]:
+		var zone := game.terrain.income.keys().find(game.terrain.homes[side])
+		if game.economy.control[zone]==game.team and not game.occupied.has(game.terrain.spawns[side]):
+			recruit_spawn = side
+			break
+	hud.buttons.clear()
+	hud.queue_redraw()
+
+func _recruit_action(key: String) -> void:
+	if key=="Cancel":
+		recruiting = false
+	elif key=="Recruit":
+		if not input_enabled() or game.purchase_error(recruit_index,recruit_spawn)!="":
+			return
+		recruiting = false
+		command("purchase")
+	elif key in game.terrain.homes:
+		recruit_spawn = game.terrain.homes.find(key)
+	else:
+		for i in game.config.roster.size():
+			if game.config.roster[i].code==key and key in game.reserves.decks[game.team]:
+				recruit_index = i
+	hud.buttons.clear()
+	hud.queue_redraw()
+
+func action(key: String) -> void:
+	if deck_panel:
+		_deck_action(key)
+		return
+	if recruiting:
+		_recruit_action(key)
+		return
+	if not fire_order.is_empty():
+		if key=="Confirm shot":
+			_confirm_fire()
+		elif key=="Cancel shot":
+			fire_order = {}
+			hud.buttons.clear()
+			hud.queue_redraw()
+		return
+	if finished() and key not in ["Restart","Leave fog","Leave"]:
+		return
+	if passing:
+		if key == "Ready":
+			_take_seat()
+		return
+	if game is Plan and not help and key not in ["Host Online","Join Online","Host","Join","Host DTLS"]:
+		_deployment_action(key)
+		return
+	if fog and key in ["Host","Join","Host Online","Join Online","Host DTLS"]:
+		return
+	if key == "Aim" and not help:
+		set_sight(aim==null,true)
+		return
+	if key == "Sight" and not help:
+		set_sight(not sight_mode or aim!=null)
+		return
+	if key=="Fire":
+		_prepare_fire()
+		return
+	if WEAPON_KEYS.has(key):
+		var forecast := pinned_volley()
+		if forecast:
+			forecast.choose(WEAPON_KEYS[key])
+			hud.queue_redraw()
+		return
+	if key == "Unpin" and pinned_volley():
+		sight_pin = Rules.NONE
+		hover = Rules.NONE
+		update_sight()
+		hud.queue_redraw()
+		return
+	if aim and key == "Next target":
+		var targets := aim.contacts.keys()
+		if not targets.is_empty():
+			sight_pin = targets[(targets.find(sight_pin)+1)%targets.size()]
+			update_sight()
+			hud.queue_redraw()
+		return
+	if sight_mode and not aim and key == "Observer":
 		observer += 1
 		if observer == game.config.roster.size():
 			observer = -1 # Unlimited terrain-only trace.
@@ -436,9 +984,32 @@ func action(key: String) -> void:
 		copied_invite = true
 		hud.queue_redraw()
 		return
-	if not input_enabled() and key not in ["Controls","Resume","Home","Leave"]:
+	if not game is Plan and not input_enabled() and key not in ["Controls","Resume","Home","Leave"] and not finished():
 		return
 	match key:
+		"Decks":
+			if crossings and not session and not fog and not entering_code and online_seat<0:
+				_show_deck(game.config,0,false)
+		"Reinforcements": _open_recruitment()
+		"Network fog":
+			if not session and not fog:
+				network_fog = not network_fog
+		"Fog drill":
+			if game is Plan:
+				_deployment_action(key)
+			elif not session and not fog and online_seat < 0 and not entering_code:
+				_start_fog()
+		"Leave fog":
+			if fog and crossings:
+				_local_setup()
+				return
+			if fog:
+				fog = null
+				help = false
+				_replace_board(local_game)
+				local_game = null
+				choose(local_selection)
+				reset_camera()
 		"Host Online","Join Online":
 			if session:
 				return
@@ -504,13 +1075,69 @@ func action(key: String) -> void:
 		"Restart":
 			if session:
 				return
-			_replace_board(Rules.new())
+			if crossings:
+				_local_setup([],fog!=null)
+				return
+			if fog:
+				_start_fog()
+				return
+			_local_decks = false
+			_replace_board(Battle.new(Rules.fixture(crossings)))
+			hud.buttons.clear()
 			help = false
 			choose(0)
 			reset_camera()
 	hud.queue_redraw()
 
 func _input(e: InputEvent) -> void:
+	if deck_panel:
+		if e is InputEventKey and e.pressed and not e.echo:
+			action(deck_panel.shortcut(e.keycode))
+		elif e is InputEventMouseButton and e.pressed and e.button_index==MOUSE_BUTTON_LEFT:
+			action(hud.hit(e.position))
+		elif e is InputEventMouseMotion:
+			hud.queue_redraw()
+		return
+	if game is Plan and not help and not passing:
+		_deployment_input(e)
+		return
+	if recruiting:
+		if e is InputEventKey and e.pressed and not e.echo:
+			match e.keycode:
+				KEY_ESCAPE,KEY_B: action("Cancel")
+				KEY_ENTER,KEY_KP_ENTER: action("Recruit")
+				KEY_LEFT,KEY_RIGHT: action(game.terrain.homes[1-recruit_spawn])
+				KEY_1,KEY_2,KEY_3,KEY_4,KEY_5,KEY_6:
+					var index: int = e.keycode-KEY_1
+					if index<game.config.roster.size():
+						action(game.config.roster[index].code)
+		elif e is InputEventMouseButton and e.pressed and e.button_index==MOUSE_BUTTON_LEFT:
+			action(hud.hit(e.position))
+		elif e is InputEventMouseMotion:
+			hud.queue_redraw()
+		return
+	if not fire_order.is_empty() or finished():
+		if e is InputEventKey and e.pressed and not e.echo:
+			if finished():
+				if session and e.keycode==KEY_ESCAPE:
+					action("Leave")
+				elif e.keycode==KEY_R:
+					action("Restart")
+			elif e.keycode in [KEY_ENTER,KEY_KP_ENTER]:
+				action("Confirm shot")
+			elif e.keycode in [KEY_ESCAPE,KEY_BACKSPACE]:
+				action("Cancel shot")
+		elif e is InputEventMouseButton and e.pressed and e.button_index==MOUSE_BUTTON_LEFT:
+			action(hud.hit(e.position))
+		elif e is InputEventMouseMotion:
+			hud.queue_redraw()
+		return
+	if passing:
+		if e is InputEventKey and e.pressed and not e.echo and e.keycode in [KEY_ENTER,KEY_KP_ENTER]:
+			_take_seat()
+		elif e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT and hud.hit(e.position) == "Ready":
+			_take_seat()
+		return
 	if e is InputEventKey and not e.echo:
 		if e.keycode == KEY_I:
 			hud.queue_redraw()
@@ -530,8 +1157,11 @@ func _input(e: InputEvent) -> void:
 				join_code += String.chr(e.unicode)
 			hud.queue_redraw()
 			return
-		if not help and e.pressed and (e.keycode == KEY_L or (sight_mode and e.keycode == KEY_ESCAPE)):
-			action("Sight")
+		if not help and e.pressed and e.keycode in [KEY_L,KEY_G]:
+			action("Sight" if e.keycode==KEY_L else "Aim")
+			return
+		if sight_mode and e.pressed and e.keycode==KEY_ESCAPE:
+			set_sight(false)
 			return
 		if e.pressed and e.keycode in [KEY_ESCAPE,KEY_F1]:
 			if e.keycode == KEY_ESCAPE and not help and (dragging or rotate_mode or swapping >= 0 or not route.is_empty()):
@@ -543,7 +1173,14 @@ func _input(e: InputEvent) -> void:
 			return
 		if sight_mode and e.pressed and e.keycode not in [KEY_HOME,KEY_Q,KEY_E]:
 			if e.keycode == KEY_TAB:
-				action("Observer")
+				action("Next target" if aim else "Observer")
+			elif aim and e.keycode==KEY_X:
+				action("Fire")
+			elif aim and e.keycode in [KEY_0,KEY_1,KEY_2,KEY_3]:
+				var keys: Array = WEAPON_SHORTCUTS[aim.shooter]
+				var index: int = e.keycode-KEY_0
+				if index<keys.size():
+					action(keys[index])
 			return
 		if not input_enabled() and e.keycode in [KEY_V,KEY_F,KEY_SPACE,KEY_ENTER,KEY_KP_ENTER,KEY_BACKSPACE]:
 			return
@@ -562,11 +1199,14 @@ func _input(e: InputEvent) -> void:
 			KEY_F:
 				if game.can_act(selected):
 					action("Facing")
+			KEY_B: action("Reinforcements")
 			KEY_SPACE: action("End turn")
 			KEY_ENTER,KEY_KP_ENTER: confirm()
 			KEY_BACKSPACE: cancel()
 			KEY_HOME: reset_camera()
-			KEY_F3: diagnostics = not diagnostics
+			KEY_F3:
+				if not fog:
+					diagnostics = not diagnostics
 			KEY_Q: yaw += PI/3
 			KEY_E: yaw -= PI/3
 		update_camera()

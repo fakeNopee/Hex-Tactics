@@ -11,6 +11,7 @@ const PICK_OFFSETS := [Vector2i.ZERO,Vector2i(1,0),Vector2i(0,1),Vector2i(-1,1),
 	Vector2i(-1,0),Vector2i(0,-1),Vector2i(1,-1)]
 const SQ := 1.73205080757
 const TEAMS := [Color("46bbfa"),Color("fc7060")]
+const NEUTRAL := Color("ffcd64")
 var models: Array[Node3D] = []
 var landscape := Node3D.new()
 var scenery: Dictionary[int,MeshInstance3D] = {}
@@ -19,6 +20,7 @@ var rng := RandomNumberGenerator.new()
 var map: Terrain
 var faces := PackedVector3Array()
 var collision: Dictionary[Vector2i,PackedVector3Array] = {}
+var borders: Dictionary[String,PackedVector3Array] = {}
 
 static func point(p: Vector2i) -> Vector3:
 	return Vector3(SQ*(p.x+p.y*0.5),0,1.5*p.y)
@@ -135,6 +137,10 @@ func _base(p: Vector2i) -> Color:
 		tint = tint.lerp(Color("174c42") if cell.dense else Color("4a824b"),0.77)
 	elif cell.ground == "rock":
 		tint = tint.lerp(Color("c3ad92"),0.32)
+	elif cell.water():
+		tint = Color("57c2c6") if cell.ground=="ford" else Color("2689a9")
+	elif cell.ground=="buildings":
+		tint = Color("baa882")
 	return tint.lightened(rng.randf_range(-0.035,0.035))
 
 func _junction(p: Vector2i, side: int) -> Vector3:
@@ -201,6 +207,15 @@ func _side(p: Vector2i,side: int,tint: Color) -> void:
 		b = f
 		col = Color("53463b") if center.y > other.y else Color("75634f")
 	# Make the outline part of the slope to avoid coplanar flicker.
+	var cell := map.cells[p]
+	var border := cell.zone!="" and (not map.cells.has(neighbor) or cell.zone!=map.cells[neighbor].zone)
+	if border:
+		if not borders.has(cell.zone):
+			borders[cell.zone] = PackedVector3Array()
+		if edge & Terrain.ROAD:
+			borders[cell.zone].append_array(PackedVector3Array([l,l.lerp(c,1.5),r.lerp(d,1.5),r]))
+		else:
+			borders[cell.zone].append_array(PackedVector3Array([l,c,c,d,d,r]))
 	var inner_c := c.lerp(a,0.076)
 	var inner_d := d.lerp(b,0.076)
 	surface(a,b,inner_d,col)
@@ -208,6 +223,8 @@ func _side(p: Vector2i,side: int,tint: Color) -> void:
 	surface(a,inner_c,l,col)
 	surface(b,r,inner_d,col)
 	var line := Color("334b42")
+	if cell.water():
+		line = Color("9bdad7") if map.cells.has(neighbor) and not map.cells[neighbor].water() else Color("25708b")
 	surface(c,d,inner_d,line)
 	surface(c,inner_d,inner_c,line)
 	surface(l,c,inner_c,line)
@@ -222,16 +239,57 @@ func _side(p: Vector2i,side: int,tint: Color) -> void:
 		for i in range(-2,3):
 			var mark := bar+tangent*(i*0.135)
 			_band(mark-along*0.04-tangent*0.027,mark+along*0.04+tangent*0.027,tangent,0.07,Color("ffb260"))
-	elif edge & Terrain.ROAD:
+	elif edge & Terrain.ROAD and cell.ground!="bridge":
 		_road(center,out,seam,along)
 
 func _cone(at: Vector3,top: Vector3,radius: float,tint: Color) -> void:
 	for i in range(6):
 		triangle(at+corner(i,radius),at+corner(i+1,radius),top,tint)
 
+func _water(v: Vector3,ground: String) -> void:
+	for side: int in [-1,1]:
+		for i in range(3):
+			var at := v+Vector3(rng.randf_range(-0.3,0.3),0.008,side*(0.46+i*0.07))
+			stripe(at,rng.randf_range(0.13,0.34),0.025,Color("79d0dc"))
+	if ground=="bridge":
+		stripe(v+Vector3.UP*0.01,SQ,0.89,Color("553723"))
+		for i in range(11):
+			stripe(v+Vector3((i-5)*SQ/11,0.024,0),0.137,0.78,Color("f0b566") if i%2 else Color("d59951"))
+		for side: int in [-1,1]:
+			var rail := v+Vector3(0,0.035,side*0.41)
+			stripe(rail,SQ,0.08,Color("ffda8b"))
+			for i in range(-1,2):
+				var post := rail+Vector3.RIGHT*i*0.72
+				_cone(post,post+Vector3.UP*0.16,0.082,Color("613c29"))
+	elif ground=="ford":
+		for i in range(-3,4):
+			var stone := v+Vector3(i*0.224,0.016,0.10 if i%2==0 else -0.10)
+			_cone(stone,stone+Vector3.UP*0.074,0.145,Color("ffe7ac"))
+
+## Gabled roofs and walls use the same per-height batch as the trees.
+func _house(at: Vector3,side: int) -> void:
+	var axis := corner(side).normalized()
+	var across := axis.cross(Vector3.UP)*0.145
+	var along := axis*0.108
+	var high := Vector3.UP*rng.randf_range(0.19,0.27)
+	var ridge := high+Vector3.UP*0.12
+	var roof := Color("a5472e") if rng.randi_range(0,2) else Color("48545f")
+	for signum: int in [-1,1]:
+		var a := at+along*signum
+		var b := at+across*signum
+		quad(a-across,a+across,a+across+high,a-across+high,Color("ffe4af"))
+		quad(b-along,b+along,b+along+high,b-along+high,Color("d4b68e"))
+		triangle(b-along+high,b+along+high,b+ridge,Color("ffe4af"))
+		quad(a-across+high,a+across+high,at+across+ridge,at-across+ridge,roof)
+		var door := a+along*signum*0.03
+		quad(door-across*0.22,door+across*0.22,door+across*0.22+high*0.62,door-across*0.22+high*0.62,Color("524537"))
+
 func _detail(p: Vector2i,tint: Color) -> void:
 	var v := point(p)
 	var cell := map.cells[p]
+	if cell.water():
+		_water(v,cell.ground)
+		return
 	for j in range(0 if cell.road else 7):
 		var t := v+Vector3(rng.randf_range(-0.40,0.40),0.006,rng.randf_range(-0.40,0.40))
 		stripe(t,rng.randf_range(0.03,0.12),0.019,tint.lightened(0.17))
@@ -243,7 +301,10 @@ func _detail(p: Vector2i,tint: Color) -> void:
 		if cell.road and (map.flags(p,p+Rules.DIR[j]) & Terrain.ROAD or map.flags(p,p+Rules.DIR[(j+1)%6]) & Terrain.ROAD):
 			continue
 		var at := v+offset+Vector3.UP*0.008
-		if cell.ground == "forest":
+		if cell.ground=="buildings":
+			if cell.road or j%2==0:
+				_house(at,j)
+		elif cell.ground == "forest":
 			if not cell.dense and j%2==1 and not cell.road:
 				continue
 			var height := rng.randf_range(0.43,0.63) if cell.dense else rng.randf_range(0.32,0.46)
@@ -322,6 +383,46 @@ func box(root: Node3D, at: Vector3, dims: Vector3, tint: Color) -> void:
 func make_model(root: Node3D, kind: String, tint: Color) -> void:
 	var dark := Color("19292c")
 	var body := tint.darkened(0.25)
+	if kind=="ATGM":
+		# Two crew flanking a horizontal launch tube on a low mount.
+		for side in [-1,1]:
+			var at := Vector3(-0.15,0,side*0.31)
+			box(root,at+Vector3.UP*0.17,Vector3(0.26,0.34,0.23),tint)
+			box(root,at+Vector3.UP*0.44,Vector3(0.21,0.20,0.21),body)
+			box(root,at+Vector3.UP*0.54,Vector3(0.24,0.06,0.24),tint)
+		box(root,Vector3(0.06,0.18,0),Vector3(0.16,0.36,0.14),dark)
+		box(root,Vector3(0.07,0.50,-0.13),Vector3(0.24,0.13,0.12),tint)
+		for end in [-1,0,1]:
+			var tube := CylinderMesh.new()
+			tube.radial_segments = 10
+			tube.top_radius = 0.125 if end==0 else 0.15
+			tube.bottom_radius = tube.top_radius
+			tube.height = 0.88 if end==0 else 0.10
+			var mat := StandardMaterial3D.new()
+			mat.albedo_color = body if end==0 else dark
+			var part := MeshInstance3D.new()
+			part.mesh = tube
+			part.material_override = mat
+			part.rotation.z = PI/2
+			part.position = Vector3(0.06+end*0.44,0.43,0)
+			root.add_child(part)
+		return
+	if kind=="SCT":
+		# A spotter with binoculars and a kneeling rifleman.
+		for side in [-1,1]:
+			var at := Vector3(side*0.14,0,side*0.24)
+			var h := 0.39 if side<0 else 0.26
+			box(root,at+Vector3.UP*h/2,Vector3(0.26,h,0.27),body)
+			box(root,at+Vector3(-0.15,h*0.62,0),Vector3(0.12,0.24,0.22),dark)
+			box(root,at+Vector3.UP*(h+0.09),Vector3(0.21,0.19,0.21),tint)
+			box(root,at+Vector3.UP*(h+0.18),Vector3(0.27,0.07,0.27),tint)
+			if side<0:
+				for eye in [-1,1]:
+					box(root,at+Vector3(0.17,h+0.10,eye*0.065),Vector3(0.19,0.09,0.09),dark)
+			else:
+				box(root,at+Vector3(0.16,h,0.11),Vector3(0.51,0.08,0.07),dark)
+				box(root,at+Vector3(0.48,h,0.11),Vector3(0.16,0.055,0.055),body)
+		return
 	if kind == "INF":
 		for at in [Vector3(-0.26,0,0.29),Vector3(-0.26,0,-0.29),Vector3(0.28,0,0)]:
 			box(root,at+Vector3.UP*0.2,Vector3(0.24,0.4,0.29),body)
