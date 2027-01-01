@@ -1,6 +1,6 @@
 extends RefCounted
 
-## Protocol 35 payload. Every field is a little-endian signed 32-bit word. Only the
+## Protocol 55 payload. Every field is a little-endian signed 32-bit word. Only the
 ## host sends results. Unit identity, ownership and codes follow the fixture.
 const MAX_BYTES := 1024
 const CHUNK := MAX_BYTES-16
@@ -17,7 +17,14 @@ const SCOUT_ATTACK := 11
 const Reserves := preload("res://simulation/reserves.gd")
 const AMMO := ["","AP","HE","AC"]
 const Territory := preload("res://simulation/territory.gd")
-const ZONES := 5
+const ZONE_COUNTS := [2,3,4,5,6,7,8,9,10,11,12,13,14,15]
+# All playable boards fit the centered XL grid. A position uses 14 bits.
+const GRID_WIDTH := 150
+const GRID_HEIGHT := 90
+const POS_MASK := (1<<14)-1
+const SKY_FLAG := 1<<10 # Low ten bits count trail cells.
+const RIDER_FLAG := 1<<25
+const GRID_SIZE := GRID_WIDTH*GRID_HEIGHT
 const LOBBY := 12
 const TRANSPORT := 22
 const SHELL := 23
@@ -25,8 +32,8 @@ const RECOVER := 24
 const Blast := preload("res://simulation/howitzer.gd")
 const TRANSFERS := preload("res://simulation/match.gd").TRANSPORT
 const CODES := ["MBT","REC","INF","CMD","ATGM","SCT","HAT","IFV","SPG"]
-const HEADER := 15+ZONES+4
-const NO_ECONOMY := [0,0,-1,0,0,0,0,0,0,0,-1,-1,0,0]
+const HEADER := 15+2+4
+const NO_ECONOMY := [0,0,-1,0,0,0,0,-1,-1,0,0]
 const EVENTS := ["step","turned","swapped","turn_started","hit","purchased","board","unload","exit","shell"]
 const ERRORS := [
 	"Invalid request","Duplicate request","Stale order","Unit unavailable",
@@ -143,14 +150,14 @@ static func unpack_cards(word: int) -> Array:
 		word >>= 4
 	return cards
 
-## The recipient's credits, 36 two-bit command phases, five filtered
-## owners, two timing words and a fixed pair of words reserved for the final reveal.
+## The recipient's credits, 36 two-bit command phases, a zone count
+## and two bits per public owner, two timing words and a fixed pair of words reserved for the final reveal.
 static func append_economy(words: Array,packet: Dictionary) -> bool:
 	if not packet.has("economy"):
 		words.append_array(NO_ECONOMY)
 		return true
 	var data: Dictionary = packet.economy
-	if data.control.size()!=ZONES or data.phases.size()!=36:
+	if data.control.size() not in ZONE_COUNTS or data.phases.size()!=36:
 		return false
 	var balance: int = data.credits
 	words.append_array([(balance<<32)>>32,balance>>32])
@@ -159,7 +166,13 @@ static func append_economy(words: Array,packet: Dictionary) -> bool:
 		for i in 12:
 			phases |= int(data.phases[start+i])<<(2*i)
 		words.append(phases)
-	words.append_array(data.control)
+	var owners := 0
+	for i in data.control.size():
+		var owner: int = data.control[i]
+		if owner<Territory.Owner.NEUTRAL or owner>Territory.Owner.CONTESTED:
+			return false
+		owners |= (owner+1)<<(2*i)
+	words.append_array([data.control.size(),owners])
 	words.append_array(packet.get("timing",[-1,-1]))
 	for side in 2:
 		words.append(pack_cards(packet.decks[side]) if packet.winner>=0 else 0)
@@ -177,10 +190,10 @@ static func read_economy(w: PackedInt32Array,packet: Dictionary) -> bool:
 		for i in 12:
 			phases.append((word>>(2*i))&3)
 	var owners: Array[int] = []
-	for i in range(15,15+ZONES):
-		if w[i]<Territory.Owner.UNKNOWN or w[i]>Territory.Owner.CONTESTED:
-			return false
-		owners.append(w[i])
+	if w[15] not in ZONE_COUNTS or w[16]>>(2*w[15])!=0:
+		return false
+	for i in w[15]:
+		owners.append(((w[16]>>(2*i))&3)-1)
 	if w[HEADER-4]!=-1 or w[HEADER-3]!=-1:
 		packet.timing = [w[HEADER-4],w[HEADER-3]]
 	if packet.winner>=0:
@@ -216,7 +229,7 @@ static func read_masks(data: PackedInt32Array,count: int,mask: Array) -> bool:
 		mask[i] = word
 	return true
 
-## Per slot, two biased six-bit coordinates, facing, HP and guest MP.
+## Per slot, a 14-bit offset position, facing, HP and guest MP.
 ## Only the guest has a second word for its private reload clock.
 ## Larger filtered results are split by DrillLink before transmission.
 static func _snapshot_bytes(packet: Dictionary) -> PackedByteArray:
@@ -239,14 +252,15 @@ static func _snapshot_bytes(packet: Dictionary) -> PackedByteArray:
 		if unit.has("aboard"):
 			if slot<=0 or slot>15 or unit.aboard<0 or unit.aboard>=packet.units.size() or unit.has("pos"):
 				return PackedByteArray()
-			slot = (1<<23)|(slot<<15)|unit.aboard
+			slot = RIDER_FLAG|(slot<<17)|unit.aboard
 		elif slot>0:
 			var p: Vector2i = unit.pos
 			var left: int = unit.get("left",0) if unit.team==1 else 0
-			if p.x< -32 or p.x>=32 or p.y< -32 or p.y>=32 or unit.facing<0 or unit.facing>5 \
+			var pos := _hex(p)
+			if pos<0 or unit.facing<0 or unit.facing>5 \
 					or slot>15 or left<0 or left>15:
 				return PackedByteArray()
-			slot = (p.x+32)|((p.y+32)<<6)|(unit.facing<<12)|(slot<<15)|(left<<19)
+			slot = pos|(unit.facing<<14)|(slot<<17)|(left<<21)
 		words.append(slot)
 		if unit.team==1:
 			words.append(unit.get("primary_ready",0))
@@ -273,7 +287,7 @@ static func _snapshot_bytes(packet: Dictionary) -> PackedByteArray:
 	return _pack(words)
 
 ## Reject wrong directions, partial words and trailing fields before dispatch.
-static func decode(data: PackedByteArray, receiving_host: bool, roster: Array) -> Dictionary:
+static func decode(data: PackedByteArray, receiving_host: bool, roster: Array, slots: Reserves = null) -> Dictionary:
 	if data.size() < 12 or data.size() > (MAX_BYTES if receiving_host else MAX_RESULT) or data.size()%4 != 0:
 		return {}
 	var words := PackedInt32Array()
@@ -283,7 +297,7 @@ static func decode(data: PackedByteArray, receiving_host: bool, roster: Array) -
 	if words[1] < 0 or words[2] < 0:
 		return {}
 	if receiving_host:
-		return _order(words,Reserves.new(roster),roster)
+		return _order(words,slots if slots else Reserves.new(roster),roster)
 	if words[0] == REJECTION and words.size() == 4 and words[2] > 0 and words[3] >= 0 and words[3] < ERRORS.size():
 		return {"revision":words[1],"request_id":words[2],"error":ERRORS[words[3]]}
 	if words[0] == SNAPSHOT:
@@ -301,7 +315,7 @@ static func _order(w: PackedInt32Array,slots: Reserves,roster: Array) -> Diction
 		return {"kind":"recover","revision":w[1],"request_id":w[2],"id":w[3]}
 	if w[0]==SHELL:
 		if w.size()!=6 or w[3]<0 or w[3]>=units or roster[slots.types[w[3]]].code!="SPG" \
-				or w[4]< -32 or w[4]>=32 or w[5]< -32 or w[5]>=32:
+				or _hex(Vector2i(w[4],w[5]))<0:
 			return {}
 		return {"kind":"shell","revision":w[1],"request_id":w[2],"id":w[3],"dest":Vector2i(w[4],w[5])}
 	if w[0]==TRANSPORT:
@@ -403,25 +417,27 @@ static func _snapshot(w: PackedInt32Array, roster: Array) -> Dictionary:
 				return {}
 			if slot==0:
 				unit.hp = 0
-		elif slot & (1<<23):
-			var carrier := slot&0x7fff
-			var hp := (slot>>15)&15
-			if slot!=((1<<23)|(hp<<15)|carrier) or carrier>=2*count or hp==0 or clock<0:
+		elif slot & RIDER_FLAG:
+			var carrier := slot&0x3ff
+			var hp := (slot>>17)&15
+			if slot!=(RIDER_FLAG|(hp<<17)|carrier) or carrier>=2*count or hp==0 or clock<0:
 				return {}
 			unit.aboard = carrier
 			unit.hp = hp
 			if clock:
 				unit.primary_ready = clock
 		else:
-			if slot<0 or slot>=(1<<23) or clock<0:
+			if slot<0 or slot>=RIDER_FLAG or clock<0:
 				return {}
-			unit.pos = Vector2i((slot&63)-32,((slot>>6)&63)-32)
-			unit.facing = (slot>>12)&7
-			unit.hp = (slot>>15)&15
-			if unit.facing>5 or unit.hp==0 or (unit.team==0 and slot>>19!=0):
+			if (slot&POS_MASK)>=GRID_SIZE:
+				return {}
+			unit.pos = _point(slot)
+			unit.facing = (slot>>14)&7
+			unit.hp = (slot>>17)&15
+			if unit.facing>5 or unit.hp==0 or (unit.team==0 and slot>>21!=0):
 				return {}
 			if unit.team==1:
-				unit.left = slot>>19
+				unit.left = slot>>21
 				if clock!=0:
 					unit.primary_ready = clock
 			if tag==EVENTS.find("turn_started") and unit.team==w[4]:
@@ -480,51 +496,75 @@ static func _snapshot(w: PackedInt32Array, roster: Array) -> Dictionary:
 		"turn":w[5],"active":w[6],"winner":w[9],"units":units,"events":events}
 	return packet if read_economy(w,packet) else {}
 
-## Both modes encode only the recipient's impact and observed arc. No
-## launch index, unobserved lengths, victim total or shooter ID on the wire.
+## Encode offset columns so the western and eastern corners are both
+## representable. Arithmetic shift floors negative odd rows as well.
 static func _hex(p: Vector2i) -> int:
-	if p.x< -32 or p.x>=32 or p.y< -32 or p.y>=32:
+	var x := p.x+(p.y>>1)+(GRID_WIDTH>>1)
+	var y := p.y+(GRID_HEIGHT>>1)
+	if x<0 or x>=GRID_WIDTH or y<0 or y>=GRID_HEIGHT:
 		return -1
-	return (p.x+32)|((p.y+32)<<6)
+	return y*GRID_WIDTH+x
 
 static func _point(word: int) -> Vector2i:
-	return Vector2i((word&63)-32,((word>>6)&63)-32)
+	var index := word&POS_MASK
+	var r := floori(float(index)/GRID_WIDTH)-(GRID_HEIGHT>>1)
+	return Vector2i(index%GRID_WIDTH-(GRID_WIDTH>>1)-(r>>1),r)
 
+## Both modes encode only the recipient's impact and observed arc.
 static func shell_words(event: Dictionary) -> Array:
-	if event.size()!=5 or event.hits.size()>Blast.MAX_HITS or event.trail.size()>2*Blast.MAX_RANGE+1:
+	var filtered := event.has("sky")
+	if event.size()!=5+int(filtered) or event.hits.size()>Blast.MAX_HITS or event.trail.size()>Blast.MAX_TRAIL \
+			or (filtered and (event.trail.is_empty() or event.sky.size()!=event.trail.size())):
 		return []
 	var dest := -1 if event.pos==Blast.Rules.NONE else _hex(event.pos)
-	var words := [event.turn,dest,event.hits.size(),event.trail.size()]
+	if dest<0 and event.pos!=Blast.Rules.NONE:
+		return []
+	var words := [event.turn,dest,event.hits.size(),event.trail.size()|(SKY_FLAG if filtered else 0)]
 	for hit: Dictionary in event.hits:
 		var pos := _hex(hit.pos)
 		if pos<0 or hit.id<0 or hit.id>=1024 or hit.before>15 or hit.remaining<0 or hit.remaining>=hit.before:
 			return []
-		words.append(pos|(hit.id<<12)|(hit.before<<22)|(hit.remaining<<26))
-	for p: Vector2i in event.trail:
-		var point := _hex(p)
-		if point<0:
+		# The top HP bit occupies the sign bit of this transport word.
+		var packed: int = pos|(hit.id<<14)|(hit.before<<24)|(hit.remaining<<28)
+		words.append((packed<<32)>>32)
+	# Pack the observed band and break above the 14-bit map index.
+	for i in event.trail.size():
+		var point := _hex(event.trail[i])
+		var sample: int = event.sky[i] if filtered else 0
+		if point<0 or sample<0 or (sample&~Blast.BREAK)>Blast.MAX_BAND:
 			return []
-		words.append(point)
+		words.append(point|(sample<<14))
 	return words
 
 static func read_shell(w: PackedInt32Array,count: int) -> Dictionary:
-	if w.size()<4 or w[0]<1 or w[1]< -1 or w[1]>4095 or w[2]<0 or w[2]>Blast.MAX_HITS \
-			or w[3]<0 or w[3]>2*Blast.MAX_RANGE+1 or w.size()!=4+w[2]+w[3]:
+	if w.size()<4 or w[0]<1 or w[1]< -1 or w[1]>=GRID_SIZE or w[2]<0 or w[2]>Blast.MAX_HITS \
+			or w[3]<0 or w[3]>=2*SKY_FLAG:
+		return {}
+	var length := w[3]&(SKY_FLAG-1)
+	var filtered := w[3]>=SKY_FLAG
+	if length>Blast.MAX_TRAIL or (filtered and length==0) or w.size()!=4+w[2]+length:
 		return {}
 	var hits: Array[Dictionary] = []
 	for i in w[2]:
 		var value := w[4+i]
-		var id := (value>>12)&1023
-		var before := (value>>22)&15
-		var remaining := value>>26
-		if id>=count or remaining<0 or remaining>=before:
+		var id := (value>>14)&1023
+		var before := (value>>24)&15
+		var remaining := (value>>28)&15
+		if (value&POS_MASK)>=GRID_SIZE or id>=count or remaining<0 or remaining>=before:
 			return {}
 		hits.append({"id":id,"pos":_point(value),"before":before,"remaining":remaining})
 	var trail: Array[Vector2i] = []
-	for i in w[3]:
+	var sky: Array[int] = []
+	for i in length:
 		var value := w[4+w[2]+i]
-		if value<0 or value>4095:
+		var sample := value>>14
+		if value<0 or (value&POS_MASK)>=GRID_SIZE or (sample&~Blast.BREAK)>Blast.MAX_BAND or (not filtered and sample!=0):
 			return {}
 		trail.append(_point(value))
-	return {"kind":"shell","turn":w[0],"pos":Blast.Rules.NONE if w[1]<0 else _point(w[1]),
+		if filtered:
+			sky.append(sample)
+	var result := {"kind":"shell","turn":w[0],"pos":Blast.Rules.NONE if w[1]<0 else _point(w[1]),
 		"hits":hits,"trail":trail}
+	if filtered:
+		result.sky = sky
+	return result

@@ -8,8 +8,16 @@ const PORT := Link.LOCAL_PORT
 const Codec := preload("res://network/drill_codec.gd")
 const FogCodec := preload("res://network/fog_codec.gd")
 const FogView := preload("res://network/fog_view.gd")
-const PROTOCOL := 35
-const FOG_PROTOCOL := 36
+const PROTOCOL := 55
+const FOG_PROTOCOL := 56
+const Room := preload("res://network/sandbox_room.gd")
+signal sandbox_changed(notice: String)
+var room := Room.new()
+const MapLobby := preload("res://network/map_lobby.gd")
+signal map_changed
+var map_lobby: MapLobby
+var map_pool := MapLobby.all_maps()
+var _swap_starts := false
 const Plan := View.Plan
 const Clock := preload("res://simulation/deployment_clock.gd")
 const DRAFT := 13
@@ -21,15 +29,28 @@ const CHOICE := 18
 const CONSENT := 19
 const REMATCH := 20
 const NEXT_MATCH := 21
-const DRAW_VOTE := 25
-const DRAW_STATE := 26
 const FINISH := 27
+const SURRENDER := 29
+const DECK_REQUEST := 30
+const DECK_SUBMIT := 31
+const Checkpoint := preload("res://network/checkpoint.gd")
+const CHECKPOINT := 38
+enum Proposal { ASK, ACCEPT, DECLINE, CANCEL, COMMIT }
+signal checkpoint_changed(message: String)
+signal checkpoint_restored
+var checkpoints: Dictionary[int,Checkpoint] = {}
+var proposal := -1 # Zero means save. Positive IDs refer to earlier saves.
+var _answer := Proposal.ASK
+var answering: bool:
+	get: return _answer!=Proposal.ASK
+var _proposal_id := 0
+enum Lobby { OPEN, LOCK, UNLOCK }
+var _guest_lock := 0
+var _cards_sent := false
+var surrender_pending := false
 const MatchClock := preload("res://simulation/match_clock.gd")
 const End := Host.MatchState.End
-const Vote := MatchClock.Vote
 var timer: MatchClock
-var pending_vote := -1
-signal draw_changed
 signal rematch_changed
 signal rematch_started
 var match_number: int:
@@ -48,7 +69,7 @@ var deployment_seconds := -1
 var editing: bool:
 	get: return not _in_flight.is_empty()
 var _in_flight: Array = []
-var _red_plan: Plan
+var _guest_plan: Plan
 var _clock: Clock
 var _sequence := 0
 var _last_status := []
@@ -86,6 +107,8 @@ var _guest_revision := -1
 func _init(player: int,with_fog: bool = false,crossings: bool = false,settings: Dictionary = {}) -> void:
 	seat = player
 	_link.crossings = crossings
+	if crossings:
+		map_lobby = MapLobby.new(seat,_send_setup,_coin)
 	var fixture := settings if not settings.is_empty() else Host.settings(with_fog,crossings)
 	_link.balance = Link.Balance.new(fixture)
 	_selected = _link.balance.fixture
@@ -110,6 +133,7 @@ func estimates() -> Dictionary:
 	return _link.estimates() if live else {}
 
 func close() -> void:
+	map_lobby = null
 	_clear_review()
 	_selected = _link.balance.fixture
 	_reset_match()
@@ -118,8 +142,16 @@ func close() -> void:
 ## Release the old authority and all setup state. Keep the final seat view
 ## readable on disconnect. A rematch replaces it before publishing setup.
 func _reset_match() -> void:
+	room = Room.new()
+	_link.test_stream = false
+	checkpoints.clear()
+	proposal = -1
+	_answer = Proposal.ASK
+	_proposal_id = 0
 	timer = null
-	pending_vote = -1
+	_guest_lock = 0
+	_cards_sent = false
+	surrender_pending = false
 	_authority = null
 	_guest_revision = -1
 	_sequence = 0
@@ -129,7 +161,7 @@ func _reset_match() -> void:
 	rematch_ready = false
 	opponent_rematch = false
 	plan = null
-	_red_plan = null
+	_guest_plan = null
 	_clock = null
 	_in_flight.clear()
 	selecting = false
@@ -147,6 +179,49 @@ func _stop(reason: String) -> void:
 		stopped.emit(reason)
 
 func _admitted() -> void:
+	if map_lobby:
+		if map_lobby.open(_link.balance,fog,map_pool):
+			map_changed.emit()
+		elif map_lobby:
+			_stop(map_lobby.error)
+		return
+	_compare_balance()
+
+func accept_map() -> void:
+	if map_lobby and map_lobby.accept():
+		_link.receiving_map = true
+		map_changed.emit()
+
+func _map_packet(data: PackedByteArray) -> void:
+	var lobby := map_lobby
+	if lobby.stage==MapLobby.Stage.WAIT:
+		if seat!=1 or data.size()<8 or data.decode_s32(0)!=MapLobby.POOL \
+				or not lobby.open(_link.balance,fog,data.decode_s32(4)):
+			_stop(lobby.error)
+			return
+	if not lobby.receive(data):
+		_stop(lobby.error)
+		return
+	_link.receiving_map = lobby.stage==MapLobby.Stage.RECEIVING
+	map_changed.emit()
+	if lobby.stage!=MapLobby.Stage.ASSIGNED or (seat==0 and lobby.proposal.is_empty()):
+		return
+	_link.balance = lobby.maps[lobby.map_vote.winner]
+	_link.proposal = lobby.proposal
+	_swap_starts = lobby.side_vote.winner==1
+	map_lobby = null
+	_use_preset(_link.balance.fixture)
+	if seat==0:
+		_compare_balance()
+
+func _use_preset(preset: Dictionary) -> void:
+	_selected = preset.duplicate(true)
+	_selected.terrain.erase("swap_starts")
+	if _swap_starts:
+		_selected.terrain.swap_starts = true
+	_set_view(fog)
+
+func _compare_balance() -> void:
 	var local := _link.balance
 	if not _link.proposal.is_empty() and _link.proposal!=local.values:
 		review = Review.HOST
@@ -180,8 +255,7 @@ func confirm_balance() -> void:
 		balance_changed.emit()
 
 func _apply_balance() -> void:
-	_selected = _link.balance.resolve(_choice)
-	_set_view(fog)
+	_use_preset(_link.balance.resolve(_choice))
 	_clear_review()
 
 ## The host can select only one of the two complete proposals. Echo the
@@ -220,48 +294,77 @@ func _open_game() -> void:
 	_deadline = 0
 	if _link.crossings:
 		selecting = true
-		if _send_lobby(0):
+		if _send_lobby(Lobby.OPEN):
 			lobby_changed.emit()
 		return
 	_authority = Host.new(fog,false,[],[],view.first_side,_selected)
 	_publish()
 
-## 0 opens the selector. Each seat sends 1 to lock. The guest sends
-## its cards to the authority only after BOTH seats have locked.
+## Selection changes send readiness only. A host commitment must reach
+## the guest before it can disclose cards, even when two clicks cross.
 func _send_lobby(value: int) -> bool:
 	return _link.send(Codec._pack([Codec.LOBBY,value]))
 
 func lock_deck(cards: Array) -> void:
-	if not selecting or locked or not Deck.error(view.config.roster,cards).is_empty():
+	if not selecting or locked or room.waiting or room.wants[seat] or not Deck.error(view.config.roster,cards).is_empty():
 		return
+	room.clear_votes()
 	view.reserves.decks[seat] = cards.duplicate()
 	locked = true
-	if _send_lobby(1):
+	if seat==1:
+		_guest_lock += 1
+	if _send_lobby(Lobby.LOCK):
+		_ready_changed()
+
+func unlock_deck() -> void:
+	if not selecting or not locked or other_ready or _cards_sent:
+		return
+	locked = false
+	if _send_lobby(Lobby.UNLOCK):
 		_ready_changed()
 
 func _ready_changed() -> void:
 	if locked and other_ready:
 		_deadline = Time.get_ticks_msec()+Link.TIMEOUT_MS
-		if seat==1 and not _send_lobby(Codec.pack_cards(view.reserves.decks[seat])):
+		if seat==0 and not _send_setup([DECK_REQUEST,_guest_lock]):
 			return
+	else:
+		_deadline = 0
 	lobby_changed.emit()
 
-func _receive_lobby(value: int) -> void:
-	if seat==1 and not selecting and value==0:
-		_deadline = 0
-		selecting = true
-		lobby_changed.emit()
-	elif selecting and not other_ready and value==1:
-		other_ready = true
+func _deck_packet(data: PackedByteArray) -> bool:
+	if data.size() not in [8,12]:
+		return false
+	var tag := data.decode_s32(0)
+	var value := data.decode_s32(4)
+	if tag==Codec.LOBBY and data.size()==8:
+		if seat==1 and not selecting and value==Lobby.OPEN:
+			_deadline = 0
+			selecting = true
+			lobby_changed.emit()
+			return true
+		if not selecting or _cards_sent or value!=(Lobby.UNLOCK if other_ready else Lobby.LOCK):
+			return false
+		room.clear_votes()
+		other_ready = value==Lobby.LOCK
+		if seat==0 and other_ready:
+			_guest_lock += 1
 		_ready_changed()
-	elif selecting and seat==0 and locked and other_ready:
-		var cards := Codec.unpack_cards(value)
-		if Deck.error(view.config.roster,cards).is_empty():
-			_start_deployment(cards)
-		else:
-			_stop("Invalid deck")
-	else:
-		_stop("Unexpected deck message")
+		return true
+	if not selecting or not other_ready or value<=0 or value>_guest_lock:
+		return false
+	if seat==1 and tag==DECK_REQUEST and data.size()==8 and not _cards_sent:
+		if not locked or value<_guest_lock:
+			return true # The withdrawal is already on its way to the host.
+		_cards_sent = true
+		return _send_setup([DECK_SUBMIT,value,Codec.pack_cards(view.reserves.decks[seat])])
+	if seat==0 and tag==DECK_SUBMIT and data.size()==12 and locked and value==_guest_lock:
+		var cards := Codec.unpack_cards(data.decode_s32(8))
+		if not Deck.error(view.config.roster,cards).is_empty():
+			return false
+		_start_deployment(cards)
+		return true
+	return false
 
 func _now() -> int:
 	return Time.get_ticks_msec()
@@ -274,8 +377,8 @@ func _send_setup(words: Array) -> bool:
 
 func _start_deployment(red_cards: Array) -> void:
 	plan = Plan.new(view.config,0,view.reserves.decks[0])
-	_red_plan = Plan.new(view.config,1,red_cards)
-	if plan.setup_error!="" or _red_plan.setup_error!="":
+	_guest_plan = Plan.new(view.config,1,red_cards)
+	if plan.setup_error!="" or _guest_plan.setup_error!="":
 		_stop("Deployment unavailable")
 		return
 	selecting = false
@@ -284,7 +387,7 @@ func _start_deployment(red_cards: Array) -> void:
 	_status()
 
 ## Only the authority advances the shared clock. With neither ready no
-## countdown is published. Edits by Blue never generate a status packet.
+## countdown is published. Edits by the host never generate a status packet.
 func _status() -> void:
 	if _clock.locked():
 		_lock_armies()
@@ -293,7 +396,7 @@ func _status() -> void:
 	if status==_last_status:
 		return
 	_last_status = status
-	other_ready = _red_plan.ready
+	other_ready = _guest_plan.ready
 	deployment_seconds = _clock.seconds()
 	if _send_setup([STATUS,_sequence,_clock.mask,deployment_seconds]):
 		deployment_changed.emit()
@@ -305,18 +408,18 @@ func _tick() -> void:
 
 func _lock_armies() -> void:
 	var mask := _clock.mask
-	if not plan.expire() or not _red_plan.expire():
+	if not plan.expire() or not _guest_plan.expire():
 		_stop("Cannot complete deployment")
 		return
 	var first := _coin() if match_number==1 else view.first_side
-	var decks := [plan.reserves.decks[0],_red_plan.reserves.decks[1]]
-	var armies := [plan.formation,_red_plan.formation]
+	var decks := [plan.reserves.decks[0],_guest_plan.reserves.decks[1]]
+	var armies := [plan.formation,_guest_plan.formation]
 	_clock = null
 	_locked_armies = true
 	view.first_side = first
 	view.opening = plan
 	_authority = Host.new(fog,true,decks,armies,first,_selected)
-	_red_plan = null
+	_guest_plan = null
 	timer = MatchClock.new(_selected.terrain.clock,first,fog)
 	if _send_setup([LOCK,_sequence,mask,first]):
 		_publish()
@@ -347,10 +450,10 @@ func _from_guest(data: PackedByteArray) -> bool:
 		return false
 	var kind := data.decode_s32(8)
 	var p := Vector2i(data.decode_s32(16),data.decode_s32(20))
-	var accepted := _red_plan.edit(kind,data.decode_s32(12),p)==""
+	var accepted := _guest_plan.edit(kind,data.decode_s32(12),p)==""
 	_sequence += 1
 	if _send_setup([ACK,_sequence,int(accepted)]) and accepted and kind in [Plan.Edit.READY,Plan.Edit.UNREADY]:
-		_clock.set_ready(1,_red_plan.ready)
+		_clock.set_ready(1,_guest_plan.ready)
 		_status()
 	return true
 
@@ -376,7 +479,7 @@ func _from_host(data: PackedByteArray) -> bool:
 		return false
 	var extra := data.decode_s32(12)
 	if not plan:
-		if tag!=STATUS or value!=0 or extra!=-1 or not selecting or not locked or not other_ready:
+		if tag!=STATUS or value!=0 or extra!=-1 or not selecting or not locked or not other_ready or not _cards_sent:
 			return false
 		plan = Plan.new(view.config,1,view.reserves.decks[1])
 		if plan.setup_error!="":
@@ -417,6 +520,8 @@ func _send(packet: Dictionary) -> bool:
 	return _link.send(data,packet.get("winner",-1)>=0)
 
 func poll() -> void:
+	if map_lobby:
+		map_lobby.flush(_now())
 	_tick()
 	_check_expiry(_now())
 	if _deadline != 0 and Time.get_ticks_msec() >= _deadline:
@@ -425,8 +530,9 @@ func poll() -> void:
 	_link.poll()
 
 func request_rematch() -> void:
-	if not live or view.winner<0 or rematch_ready:
+	if not live or view.winner<0 or rematch_ready or answering:
 		return
+	cancel_proposal()
 	rematch_ready = true
 	if _send_setup([REMATCH]):
 		_check_rematch()
@@ -466,6 +572,7 @@ func _after_result(data: PackedByteArray) -> void:
 			if data.size()!=4:
 				_stop("Invalid rematch request")
 			elif not opponent_rematch:
+				cancel_proposal()
 				opponent_rematch = true
 				_check_rematch()
 		NEXT_MATCH:
@@ -477,6 +584,23 @@ func _after_result(data: PackedByteArray) -> void:
 		# Late gameplay packets cannot change a finished result.
 
 func _on_data(data: PackedByteArray) -> void:
+	if view.sandbox and view.winner>=0 and data.size()>=4 and data.decode_s32(0)==Room.TAG:
+		# A final surrender can cross an edit request in flight.
+		return
+	if data.size()>=4 and data.decode_s32(0) in [Room.TAG,Room.Wire.PUBLIC_BOARD,Room.Wire.TEST_VIEW]:
+		if not room.receive(self,data):
+			_stop("Invalid sandbox update")
+		return
+	if room.board or not room._partial.is_empty():
+		_stop("Unexpected message during sandbox setup")
+		return
+	if live and data.size()>=4 and data.decode_s32(0)==CHECKPOINT:
+		if not _checkpoint_packet(data):
+			_stop("Invalid checkpoint decision")
+		return
+	if map_lobby:
+		_map_packet(data)
+		return
 	if view.winner>=0:
 		_after_result(data)
 		return
@@ -492,17 +616,29 @@ func _on_data(data: PackedByteArray) -> void:
 		if seat==0 and _locked_armies and data.size()==24 and data.decode_s32(0)==DRAFT:
 			return # Crossed the host deadline on the reliable channel.
 		if not live and not _locked_armies:
-			if not plan and data.size()==8 and data.decode_s32(0)==Codec.LOBBY:
-				_receive_lobby(data.decode_s32(4))
+			if not plan and data.size()>=4 and data.decode_s32(0) in [Codec.LOBBY,DECK_REQUEST,DECK_SUBMIT]:
+				if not _deck_packet(data):
+					_stop("Invalid deck message")
 			elif not (_from_guest(data) if seat==0 else _from_host(data)):
 				_stop("Invalid deployment message")
 			return
-	if live and timer and data.size()>=4 and data.decode_s32(0) in [DRAW_VOTE,DRAW_STATE,FINISH]:
-		if not _draw_packet(data):
+	if live and timer and data.size()>=4 and data.decode_s32(0)==SURRENDER:
+		# Only the guest can send a request. There is no client-supplied loser.
+		if seat!=0 or data.size()!=4:
+			_stop("Invalid surrender")
+		elif not _check_expiry(_now()):
+			_conclude(End.SECOND_SEAT_SURRENDERED)
+		return
+	if live and timer and data.size()>=4 and data.decode_s32(0)==FINISH:
+		if not _receive_finish(data):
 			_stop("Invalid match decision")
 		return
-	var packet := FogCodec.decode(data,seat==0,view.config.roster) if fog else Codec.decode(data,seat==0,view.config.roster)
-	if packet.is_empty():
+	var packet: Dictionary
+	if view.sandbox and seat==0:
+		packet = Codec.decode(data,true,view.config.roster,view.reserves)
+	else:
+		packet = FogCodec.decode(data,seat==0,view.config.roster) if fog else Codec.decode(data,seat==0,view.config.roster)
+	if packet.is_empty() or (view.sandbox and seat==1 and not packet.has("error")):
 		_stop("Invalid packet")
 		return
 	if seat == 0:
@@ -525,7 +661,7 @@ func _accept(snapshot: Dictionary) -> void:
 	if timer and seat==1 and (not snapshot.has("timing") or not timer.valid_change(snapshot.timing,view.revision<0,snapshot.team)):
 		_stop("Invalid match clock")
 		return
-	if not view.apply_snapshot(snapshot,expected):
+	if not (view.apply_test(snapshot,expected) if view.sandbox else view.apply_snapshot(snapshot,expected)):
 		_stop("Snapshot mismatch")
 		return
 	if timer and seat==1:
@@ -536,7 +672,10 @@ func _accept(snapshot: Dictionary) -> void:
 	selecting = false
 	live = true
 	pending = 0
-	_deadline = 0
+	if view.winner>=0:
+		surrender_pending = false
+	if not surrender_pending:
+		_deadline = 0
 	updated.emit()
 
 func _publish() -> void:
@@ -545,7 +684,10 @@ func _publish() -> void:
 	if red.revision!=_guest_revision:
 		if timer:
 			red.timing = timer.red_words()
-		if not _send(red):
+		if view.sandbox:
+			if not Room.send_stream(self,Room.Wire.TEST_VIEW,Room.Wire.encode(red)):
+				return
+		elif not _send(red):
 			return
 		_guest_revision = red.revision
 	var blue := _authority.view_for(0,maxi(0,view.revision))
@@ -558,9 +700,10 @@ func _resolve(player: int, request: Dictionary) -> void:
 		return
 	var error := _authority.submit(player,request)
 	if error.is_empty():
+		cancel_proposal()
 		var changed := _authority.battle().team!=player
 		if timer:
-			timer.accepted(received,request.kind,_authority.battle().team,_authority.quiet_for(1-player))
+			timer.accepted(received,request.kind,_authority.battle().team)
 		_publish()
 		_resume_play(changed,request.kind in ["attack","shell"])
 	elif player == 0:
@@ -573,7 +716,7 @@ func _resolve(player: int, request: Dictionary) -> void:
 		_stop("Invalid request")
 
 func submit(intent: Dictionary) -> void:
-	if not live or pending != 0 or view.team != seat or view.winner>=0:
+	if not live or pending != 0 or answering or room.wants[seat] or surrender_pending or view.team != seat or view.winner>=0:
 		return
 	var request := intent.duplicate()
 	pending = view.last_request+1
@@ -587,7 +730,7 @@ func submit(intent: Dictionary) -> void:
 		_send(request)
 
 ## The monotonic deadline is checked on idle frames and at each incoming
-## decision. Neither rejection nor a draw request resets the allowance.
+## decision. Rejections never reset the allowance.
 func _check_expiry(now: int) -> bool:
 	if seat==0 and live and timer and view.winner<0 and timer.expired(now):
 		_conclude(End.TIME)
@@ -603,93 +746,212 @@ func _resume_play(new_turn: bool,check_damage: bool) -> void:
 	var delay := int(estimates().get("rtt_ms",0)) if new_turn and view.team==1 else 0
 	timer.resume(_now(),delay)
 
-func vote(action: int) -> void:
-	if not live or not timer or view.winner>=0 or pending_vote>=0 or not timer.allowed(seat,action):
+func surrender() -> void:
+	if not live or not timer or view.winner>=0 or pending!=0 or answering or room.wants[seat] or surrender_pending:
 		return
 	if seat==0:
-		_decide(0,action)
+		if not _check_expiry(_now()):
+			_conclude(End.FIRST_SEAT_SURRENDERED)
 	else:
-		pending_vote = action
-		if _send_setup([DRAW_VOTE,timer.serial,action]):
-			draw_changed.emit()
-
-func _decide(player: int,action: int) -> void:
-	if _check_expiry(_now()):
-		return
-	if action==Vote.ACCEPT:
-		_conclude(End.AGREEMENT)
-		return
-	timer.change_offer(player if action==Vote.OFFER else -1)
-	if _send_setup([DRAW_STATE,timer.serial,timer.offer]):
-		draw_changed.emit()
-
-## An offer generation is independent of board revisions. A hidden move
-## cannot invalidate a proposal, and a delayed accept cannot match a new one.
-func _draw_packet(data: PackedByteArray) -> bool:
-	var tag := data.decode_s32(0)
-	if tag==FINISH:
-		return seat==1 and data.size()==28 and _receive_finish(data.to_int32_array())
-	if data.size()!=12:
-		return false
-	var serial := data.decode_s32(4)
-	var value := data.decode_s32(8)
-	if seat==0:
-		if tag!=DRAW_VOTE or serial<0 or serial>timer.serial or value not in Vote.values():
-			return false
-		if serial<timer.serial:
-			return true # The crossing decision already has a reply on this stream.
-		if not timer.allowed(1,value):
-			return false
-		_decide(1,value)
-	elif tag==DRAW_STATE and serial==timer.serial+1:
-		if timer.offer<0:
-			if value!=0 and not (value==1 and pending_vote==Vote.OFFER):
-				return false
-		elif value!=-1:
-			return false
-		timer.change_offer(value)
-		pending_vote = -1
-		draw_changed.emit()
-	else:
-		return false
-	return true
+		surrender_pending = true
+		_deadline = Time.get_ticks_msec()+Link.TIMEOUT_MS
+		_send_setup([SURRENDER])
 
 ## Announce a decision after all previous accepted results on this match's
-## ordered stream. Bind it to Red's last permitted revision, never Blue's.
+## ordered stream. Use the guest's last permitted revision.
 func _conclude(reason: End) -> void:
-	var decks := _authority.battle().reserves.decks
-	var words := [FINISH,_guest_revision,view.turn,reason,timer.serial,
+	cancel_proposal()
+	var decks := [[],[]] if view.sandbox else _authority.battle().reserves.decks
+	var words := [FINISH,_guest_revision,view.turn,reason,
 		Codec.pack_cards(decks[0]),Codec.pack_cards(decks[1])]
 	if not _send_setup(words):
 		return
 	_authority.conclude(reason)
+	_guest_revision += 1 # FINISH advances both seat views without a snapshot.
 	if not _finish_view(reason,decks):
 		_stop("Invalid final decks")
 
-func _receive_finish(words: PackedInt32Array) -> bool:
-	if words[1]!=view.revision or words[2]!=view.turn or words[4]!=timer.serial:
+func _receive_finish(data: PackedByteArray) -> bool:
+	if seat!=1 or data.size()!=24 or data.decode_s32(0)!=FINISH:
+		return false
+	var words := data.to_int32_array()
+	if view.sandbox and (words[4]!=0 or words[5]!=0):
+		return false
+	if words[1]!=view.revision or words[2]!=view.turn:
 		return false
 	match words[3]:
+		End.FIRST_SEAT_SURRENDERED:
+			pass
+		End.SECOND_SEAT_SURRENDERED:
+			if not surrender_pending:
+				return false
 		End.TIME:
 			if not timer.timed():
 				return false
-		End.AGREEMENT:
-			if timer.offer!=1 and not (timer.offer==0 and pending_vote==Vote.ACCEPT):
-				return false
 		End.EXHAUSTED:
-			if view.revision!=0 and view.active!=-1:
+			if view.sandbox or (view.revision!=0 and view.active!=-1):
 				return false
 		_: return false
-	return _finish_view(words[3] as End,[Codec.unpack_cards(words[5]),Codec.unpack_cards(words[6])])
+	return _finish_view(words[3] as End,[Codec.unpack_cards(words[4]),Codec.unpack_cards(words[5])])
 
 func _finish_view(reason: End,decks: Array) -> bool:
+	room.clear_votes()
 	if not view.conclude(reason,decks):
 		return false
 	timer.hold(_now())
 	if reason==End.TIME and timer.bank[view.team]>=0:
 		timer.bank[view.team] = 0
-	pending_vote = -1
+	surrender_pending = false
 	pending = 0
 	_deadline = 0
 	updated.emit()
 	return true
+
+## Only the guest's published revision crosses the wire. Ordered delivery
+## makes each seat's last committed view the base for its own private copy.
+func can_propose(target: int) -> bool:
+	return seat==0 and live and not room.wants.has(true) and not rematch_ready and not opponent_rematch and proposal<0 \
+		and ((target==0 and view.winner<0) or checkpoints.has(target))
+
+func propose_checkpoint(target: int) -> void:
+	if not can_propose(target) or _check_expiry(_now()):
+		return
+	_proposal_id += 1
+	if _send_setup([CHECKPOINT,Proposal.ASK,_proposal_id,target,_guest_revision,view.turn]):
+		proposal = target
+		checkpoint_changed.emit("")
+
+func answer_checkpoint(accept: bool) -> void:
+	if seat!=1 or proposal<0 or answering or pending!=0 or surrender_pending or rematch_ready:
+		return
+	var decision := Proposal.ACCEPT if accept else Proposal.DECLINE
+	if _send_setup([CHECKPOINT,decision,_proposal_id]):
+		_answer = decision
+		checkpoint_changed.emit("")
+
+func _clear_proposal(message: String) -> void:
+	proposal = -1
+	_answer = Proposal.ASK
+	checkpoint_changed.emit(message)
+
+func cancel_proposal() -> void:
+	if seat==0 and proposal>=0 and _send_setup([CHECKPOINT,Proposal.CANCEL,_proposal_id]):
+		_clear_proposal("Request closed")
+
+func _checkpoint_packet(data: PackedByteArray) -> bool:
+	if data.size() not in [12,24,32]:
+		return false
+	var words := data.to_int32_array()
+	var kind := words[1]
+	var serial := words[2]
+	if seat==0:
+		if words.size()!=3 or kind not in [Proposal.ACCEPT,Proposal.DECLINE] or serial<=0 or serial>_proposal_id:
+			return false
+		# An answer can cross a cancellation, a result or another proposal.
+		if serial<_proposal_id or proposal<0:
+			return true
+		var now := _now()
+		if _check_expiry(now):
+			return true
+		if kind==Proposal.DECLINE:
+			cancel_proposal()
+			return true
+		var banks := [timer.remaining(0,now),timer.remaining(1,now)] if timer else []
+		var packet := [CHECKPOINT,Proposal.COMMIT,serial,proposal,_guest_revision,view.turn]
+		if proposal==0 and timer:
+			packet.append_array([-1 if fog else banks[0],banks[1]])
+		if _send_setup(packet):
+			_commit_checkpoint(banks,now)
+		return true
+	if kind==Proposal.ASK:
+		if words.size()!=6 or serial!=_proposal_id+1 or proposal>=0 or words[4]!=view.revision \
+				or words[5]!=view.turn or (words[3]==0 and view.winner>=0) or (words[3]!=0 and not checkpoints.has(words[3])):
+			return false
+		_proposal_id = serial
+		proposal = words[3]
+		# A crossed rematch request already tells the host to cancel.
+		if not rematch_ready:
+			checkpoint_changed.emit("")
+		return true
+	if serial!=_proposal_id or proposal<0:
+		return false
+	if kind==Proposal.CANCEL and words.size()==3:
+		_clear_proposal("Request closed")
+		return true
+	if kind!=Proposal.COMMIT or _answer!=Proposal.ACCEPT or words.size()!=(8 if timer and proposal==0 else 6) \
+			or words[3]!=proposal or words[4]!=view.revision or words[5]!=view.turn:
+		return false
+	var banks := Array(words.slice(6))
+	if timer and proposal==0 and (not timer.valid_words(banks,fog) or not timer.valid_change(banks,false,view.team)):
+		return false
+	_commit_checkpoint(banks,_now())
+	return true
+
+func _commit_checkpoint(banks: Array,now: int) -> void:
+	if proposal==0:
+		var point := Checkpoint.new(_proposal_id,view,banks,_guest_revision if seat==0 else view.revision)
+		if view.sandbox:
+			point.preset = room.tuning.current.duplicate()
+		if seat==0:
+			point.capture_host(_authority,timer)
+		checkpoints[point.id] = point
+		_clear_proposal("Saved checkpoint #%d" % point.id)
+		return
+	var point := checkpoints[proposal]
+	# The commit travels under the old number. All subsequent packets use
+	# a fresh one, so even an identical request ID from the old run is inert.
+	_link.match_number += 1
+	if view.sandbox:
+		var tune := room.tuning
+		var with_fog := fog
+		tune.install(point.preset,point.turn,"Both","Restored")
+		var settings := tune.resolve(tune.current)
+		view = FogView.new(seat,settings) if with_fog else View.new(seat,settings)
+		view.sandbox = true
+		view.reserves.reset_test()
+		if seat==0:
+			_authority = point.test_host(settings,with_fog)
+	point.restore(view,_authority,timer,now)
+	_guest_revision = point.guest_revision
+	proposal = -1
+	_answer = Proposal.ASK
+	pending = 0
+	surrender_pending = false
+	_deadline = 0
+	checkpoint_restored.emit()
+
+func begin_editing() -> void:
+	# All traffic after a shared reveal belongs to a new stream. Old
+	# checkpoints stay available but cannot restore an editing session.
+	if live:
+		_link.match_number += 1
+	_link.test_stream = true
+	_authority = null
+	_guest_revision = -1
+	timer = null
+	_deadline = 0
+	selecting = false
+	live = false
+	_locked_armies = false
+	_guest_lock = 0
+	_cards_sent = false
+	_set_view(fog)
+	sandbox_changed.emit("")
+
+func start_test(agreed: Room.Editor) -> void:
+	# Derive both projections from exactly the sealed public setup. Only
+	# the host constructs a battle capable of resolving private orders.
+	var settings := agreed.config
+	view = FogView.new(seat,settings) if fog else View.new(seat,settings)
+	if seat==0:
+		_authority = Host.new(fog,true,[],[],agreed.team,settings,agreed.play())
+	var public := Host.MatchState.new(settings,false,[],[],0,agreed.terrain)
+	agreed.install(public)
+	view.start_test(public)
+	timer = MatchClock.new(view.clock_settings(),view.team,fog)
+	if seat==1 and fog:
+		timer.bank[0] = -1
+	_guest_revision = 0
+	_locked_armies = true
+	live = true
+	updated.emit()

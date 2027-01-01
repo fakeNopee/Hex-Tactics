@@ -23,20 +23,17 @@ static func settings(with_fog: bool = false,crossings: bool = false,preset: Dict
 		return spec.code!="REC")
 	return fixture
 
-func _init(with_fog: bool = false,crossings: bool = false,picks: Array = [],armies: Array = [],first: int = 0,selected: Dictionary = {}) -> void:
+func _init(with_fog: bool = false,crossings: bool = false,picks: Array = [],armies: Array = [],first: int = 0,selected: Dictionary = {},initial: Battle = null) -> void:
 	var fixture := settings(with_fog,crossings) if selected.is_empty() else selected.duplicate(true)
 	if with_fog:
-		_fog = Fog.new(fixture,true,picks,armies,first)
+		_fog = Fog.new(fixture,true,picks,armies,first,initial)
 	else:
-		_state = Battle.new(fixture,true,picks,armies,first)
+		_state = initial if initial else Battle.new(fixture,true,picks,armies,first)
 	for spec: Dictionary in fixture.roster:
 		_max_steps = maxi(_max_steps,int(spec.mp))
 
 func battle() -> Battle:
 	return (_fog._state as Battle) if _fog else _state
-
-func quiet_for(seat: int) -> bool:
-	return _fog!=null and _fog.quiet_for(seat)
 
 func conclude(reason: MatchState.End) -> void:
 	if _fog:

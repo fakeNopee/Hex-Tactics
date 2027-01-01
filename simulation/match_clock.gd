@@ -3,31 +3,13 @@ extends RefCounted
 ## Monotonic milliseconds supplied by the controller. Only the authority
 ## decides expiry. Seat clocks are estimates between accepted snapshots.
 const LIMIT := 0x3fffffff
-const HINT := 1<<30
 var bank: Array[int] = [0,0]
 var side := 0
-var passes: Array[int] = [0,0]
-var suggestion: Array[bool] = [false,false]
 var _initial: int
 var _settings: Dictionary
 var _since := -1
 var _acted := false
 var _fog: bool
-
-enum Vote { OFFER, ACCEPT, DECLINE, WITHDRAW }
-var offer := -1
-var serial := 0
-
-func allowed(seat: int,vote: int) -> bool:
-	match vote:
-		Vote.OFFER: return offer<0
-		Vote.ACCEPT,Vote.DECLINE: return offer==1-seat
-		Vote.WITHDRAW: return offer==seat
-	return false
-
-func change_offer(player: int) -> void:
-	serial += 1
-	offer = player
 
 func _init(settings: Dictionary,first: int,with_fog: bool = false) -> void:
 	_fog = with_fog
@@ -57,7 +39,7 @@ func hold(now: int) -> void:
 
 ## Freeze at the instant of receipt. Resume only once the next input can
 ## be made. A subcommand consumes time but cannot earn an increment.
-func accepted(now: int,kind: String,next: int,hidden: bool) -> void:
+func accepted(now: int,kind: String,next: int) -> void:
 	hold(now)
 	_acted = _acted or kind!="end"
 	if next==side:
@@ -65,28 +47,20 @@ func accepted(now: int,kind: String,next: int,hidden: bool) -> void:
 	if timed():
 		var increment := int(_settings.increment if _acted else _settings.pass_increment)
 		bank[side] = mini(_initial if _settings.capped else LIMIT,bank[side]+1000*increment)
-	var threshold := int(_settings.suggest_after)
-	for seat in 2:
-		var quiet := hidden if seat!=side and _fog else not _acted
-		passes[seat] = passes[seat]+1 if quiet else 0
-		suggestion[seat] = threshold>0 and passes[seat]>=threshold
 	side = next
 	_acted = false
 
-## Red receives only its own hint. Never publish Blue's time in fog,
-## including on intermediate orders or when the match ends.
+## Only full visibility includes Blue’s time in the guest update.
 func red_words() -> Array:
-	return [-1 if _fog else bank[0],bank[1]|(HINT if suggestion[1] else 0)]
+	return [-1 if _fog else bank[0],bank[1]]
 
-func valid_words(words: Array,fog: bool,turn: int) -> bool:
-	if words.size()!=2 or not words[0] is int or not words[1] is int or words[1]<0 or words[1]>0x7fffffff:
+func valid_words(words: Array,fog: bool) -> bool:
+	if words.size()!=2 or not words[0] is int or not words[1] is int or words[1]<0 or words[1]>LIMIT:
 		return false
 	if fog and words[0]!=-1:
 		return false
-	if words[1]&HINT and (_settings.suggest_after==0 or turn<=_settings.suggest_after):
-		return false
 	for seat in range(int(fog),2):
-		var value: int = words[seat] if seat==0 else words[seat]&LIMIT
+		var value: int = words[seat]
 		if value<int(timed()) or value>(_initial if _settings.capped or not timed() else LIMIT):
 			return false
 	return true
@@ -100,7 +74,7 @@ func valid_change(words: Array,first: bool,next: int) -> bool:
 		return words==red_words()
 	var bonus := 1000*maxi(_settings.increment,_settings.pass_increment) if side!=next else 0
 	for player in range(int(_fog),2):
-		var value: int = words[player] if player==0 else words[player]&LIMIT
+		var value: int = words[player]
 		if player!=side and value!=bank[player]:
 			return false
 		if value>bank[player]+bonus:
@@ -109,8 +83,7 @@ func valid_change(words: Array,first: bool,next: int) -> bool:
 
 func sync(words: Array,next: int,now: int) -> void:
 	bank[0] = words[0]
-	bank[1] = words[1]&LIMIT
-	suggestion[1] = bool(words[1]&HINT)
+	bank[1] = words[1]
 	side = next
 	_since = -1
 	resume(now)

@@ -3,19 +3,22 @@ extends RefCounted
 ## In-memory account of one perspective. No file writes or network messages.
 ## Network input is the accepted planning view, even on the host. A shared
 ## screen has no private seat, so it never records either player's balance.
+const RulesTuning := preload("res://simulation/tuning.gd")
 const Rules := preload("res://simulation/match.gd")
 const Battle := preload("res://simulation/tank_battle.gd")
 const SeatView := preload("res://simulation/seat_view.gd")
 const View := preload("res://network/drill_view.gd")
 const FogView := preload("res://network/fog_view.gd")
 const Metrics := preload("res://reports/performance.gd")
-const SIDES := ["Blue","Red"]
+const SIDES := Rules.SIDE_NAMES
+var _colors: Array[String] = []
 const DIRECTIONS := ["E","SE","SW","W","NW","NE"]
 var metrics := Metrics.new()
 var rows: Array[Dictionary] = []
 var seat := -1
 var fog := false
 var stopped := false
+var test := false
 var _meta: Dictionary
 var _funds: Dictionary = {}
 var _events_read := 0
@@ -41,7 +44,8 @@ func resume() -> void:
 		_turn_start += gap
 		_paused_at = -1
 
-func _init(board: Rules,now: int = Time.get_ticks_msec(),match_number: int = 0) -> void:
+func _init(board: Rules,now: int = Time.get_ticks_msec(),match_number: int = 0,restored: bool = false) -> void:
+	_colors = [board.side_name(0),board.side_name(1)]
 	if board is View:
 		seat = board.seat
 		fog = board is FogView
@@ -53,10 +57,18 @@ func _init(board: Rules,now: int = Time.get_ticks_msec(),match_number: int = 0) 
 	_side = board.team
 	_meta = {"format":1,"build":ProjectSettings.get_setting("application/config/version"),
 		"rules":Battle.COMBAT_REVISION,"map":board.terrain.preset.name,
-		"perspective":SIDES[seat] if seat>=0 else "Shared","fog":fog,
-		"first_side":SIDES[_side],"outcome":"In progress"}
+		"perspective":_colors[seat] if seat>=0 else "Shared","fog":fog,
+		"first_side":_colors[_side],"outcome":"In progress"}
+	test = restored or board.sandbox
+	if board.sandbox:
+		_meta.sandbox = true
+	if test:
+		_meta.test = true
+		_meta.restored_turn = board.turn
 	if match_number>0:
 		_meta.match_number = match_number
+	if fog:
+		_meta.damage_scope = "Shared direct hits only" if _shared_fog() else "Confirmed hits only. Unseen enemy blast casualties are excluded."
 	if not _shared_fog():
 		# Map order, never slot or deployment order. Do not retain ID links.
 		var cells := board.occupied.keys()
@@ -75,6 +87,12 @@ func _init(board: Rules,now: int = Time.get_ticks_msec(),match_number: int = 0) 
 	_revision = board.revision
 	_finish(board,now)
 
+## Snapshot the public trial settings once. Later proposals and rewinds
+## cannot change the run being reviewed, even if they reuse its turn.
+func tuned(tuning: RulesTuning) -> void:
+	if _meta.get("sandbox",false):
+		_meta.merge(tuning.summary())
+
 func _track_passengers(board: Rules) -> void:
 	_carried.clear()
 	for squad in board.units:
@@ -86,7 +104,7 @@ func _shared_fog() -> bool:
 
 func _piece(board: Rules,id: int,pos: Vector2i,kind: String) -> Dictionary:
 	var unit := board.units[id]
-	var row := {"turn":_turn,"side":SIDES[unit.team],"event":kind,
+	var row := {"turn":_turn,"side":_colors[unit.team],"event":kind,
 		"unit":unit.code,"hex":board.label(pos)}
 	rows.append(row)
 	return row
@@ -104,19 +122,21 @@ func _finances(board: Rules,opening: bool = false) -> void:
 	if opening:
 		_funds = {"opening_credits":current,"deployment_cost":int(board.terrain.preset.budget)-current,
 			"credits":current,"income":0,"reinforcement_cost":0,"recovery_cost":0,"zones":held}
+		if test:
+			_funds.erase("deployment_cost")
 	var payday := _turn!=board.turn and _side==seat
 	var paid := board.recovery.spent if payday else 0
 	var change: int = current+paid-_funds.credits
 	_funds.recovery_cost += paid
 	if opening or change!=0 or payday or _funds.zones!=held:
 		var action := "opening" if opening else "income" if payday else "spending" if change<0 else "control"
-		rows.append({"turn":_turn,"side":SIDES[seat],"event":action,"credits":current+paid,
+		rows.append({"turn":_turn,"side":_colors[seat],"event":action,"credits":current+paid,
 			"change":change,"zones":held})
 	_funds.income += maxi(0,change)
 	_funds.reinforcement_cost += maxi(0,-change)
 	_funds.credits = current
 	_funds.zones = held
-	if (opening or change<0) and not _funds.has("first_exhausted"):
+	if not board.sandbox and (opening or change<0) and not _funds.has("first_exhausted"):
 		for i in board.config.roster.size():
 			var code: String = board.config.roster[i].code
 			if code in board.reserves.decks[seat] and board.reserves.available(board.units,seat,i).is_empty():
@@ -137,14 +157,14 @@ func rejected() -> void:
 	_shot = ""
 	metrics.cancel_order()
 
-func _hit(board: Rules,hit: Dictionary) -> void:
+func _hit(board: Rules,hit: Dictionary,source: String) -> void:
 	var row := _piece(board,hit.id,hit.pos,"hit")
 	row.before = int(hit.before)
 	row.remaining = int(hit.remaining)
-	if row.side==SIDES[_side]:
+	if row.side==_colors[_side]:
 		row.event = "friendly fire"
-	if _shot!="" and (seat<0 or seat==_side):
-		row.shooter = _shot
+	if source!="" and (seat<0 or seat==_side):
+		row.shooter = source
 	if hit.remaining==0 and _carried.has(hit.pos):
 		rows.append({"turn":_turn,"side":row.side,"event":"friendly cargo loss" if row.event=="friendly fire" else "lost aboard","unit":_carried[hit.pos],
 			"hex":row.hex,"shooter":row.get("shooter","")})
@@ -153,17 +173,17 @@ func _event(board: Rules,event: Dictionary) -> void:
 	match event.kind:
 		"turn","turn_started": pass # Record once from the accepted turn change.
 		"shell":
-			var row := {"turn":_turn,"side":SIDES[_side],"event":"shell"}
+			var row := {"turn":_turn,"side":_colors[_side],"event":"shell"}
 			if event.pos!=Rules.NONE:
 				row.hex = board.label(event.pos)
 			if not fog or seat==_side:
 				row.unit = "SPG"
 			rows.append(row)
 			for victim: Dictionary in event.hits:
-				_hit(board,victim)
-		"hit": _hit(board,event)
-		"attack": _hit(board,Battle.impact_report(event))
-		"hidden": rows.append({"turn":_turn,"side":SIDES[_side],"event":"hidden"})
+				_hit(board,victim,"SPG")
+		"hit": _hit(board,event,_shot)
+		"attack": _hit(board,Battle.impact_report(event),_shot)
+		"hidden": rows.append({"turn":_turn,"side":_colors[_side],"event":"hidden"})
 		"board","unload","exit":
 			_piece(board,event.id,event.pos,event.kind)
 		"spotted","lost","step","turned","purchased","swapped":
@@ -183,19 +203,25 @@ func _event(board: Rules,event: Dictionary) -> void:
 					row.facing = DIRECTIONS[board.units[event.id].facing]
 
 func _close_turn(now: int) -> void:
-	rows.append({"turn":_turn,"side":SIDES[_side],"event":"turn end",
+	rows.append({"turn":_turn,"side":_colors[_side],"event":"turn end",
 		"seconds":floori((now-_turn_start)/1000.0)})
 	_turn_start = now
 
 func _finish(board: Rules,now: int) -> void:
 	if board.winner<0:
 		return
-	_meta.outcome = "Draw" if board.winner==Rules.Deck.DRAW else SIDES[board.winner]+" wins"
+	_meta.outcome = "Draw" if board.winner==Rules.Deck.DRAW else _colors[board.winner]+" wins"
 	_meta.reason = "Command-only decks" if board.winner==Rules.Deck.DRAW else "Last command destroyed"
 	if board.winner==Rules.Deck.DRAW and board.revision>0:
 		_meta.reason = "Both last commands destroyed"
 	if board.end_reason!=Rules.End.NONE:
-		_meta.reason = Rules.END_TEXT[board.end_reason]
+		_meta.reason = board.end_text()
+	elif not _shared_fog() and board.revision>0:
+		# The result screen already identifies a decisive shell. No hidden
+		# victim, position or damage is inferred from that outcome.
+		var impact: Dictionary = board.impact if board is SeatView else board.last_attack
+		if impact.get("kind")=="shell":
+			_meta.reason += " by artillery"
 	_close_turn(now)
 	stop(now)
 
@@ -222,7 +248,7 @@ func accepted(board: Rules,now: int = Time.get_ticks_msec()) -> void:
 		metrics.accept_order()
 	if _shared_fog():
 		if board.impact.get("kind")=="hit" and board.impact.turn==_turn:
-			_hit(board,board.impact)
+			_hit(board,board.impact,"")
 	else:
 		for i in range(_events_read,board.events.size()):
 			_event(board,board.events[i])
@@ -263,7 +289,7 @@ func snapshot(now: int = Time.get_ticks_msec()) -> Dictionary:
 		var stats := _type(types,side,row.unit)
 		match row.event:
 			"spotted","deployed":
-				if seat>=0 and side!=SIDES[seat] and not info.has("first_contact"):
+				if seat>=0 and side!=_colors[seat] and not info.has("first_contact"):
 					info.first_contact = row.turn
 				if row.event=="deployed":
 					stats.deployed += 1
@@ -272,7 +298,7 @@ func snapshot(now: int = Time.get_ticks_msec()) -> Dictionary:
 				sides[side].steps += 1
 			"purchased":
 				stats.arrivals += 1
-				if seat>=0 and side==SIDES[seat] and not info.has("first_purchase"):
+				if seat>=0 and side==_colors[seat] and not info.has("first_purchase"):
 					info.first_purchase = row.turn
 			"shell":
 				# Full visibility includes the opposing shell in the timeline.
@@ -317,6 +343,8 @@ func snapshot(now: int = Time.get_ticks_msec()) -> Dictionary:
 					var shooter := _type(types,other,row.shooter)
 					shooter.damage += amount
 					shooter.kills += kill
+					if row.unit=="CMD":
+						shooter.command_kills += kill
 					if row.shooter!="SPG":
 						shooter.shots += 1
 					shooter.hp_per_volley = snappedf(float(shooter.damage)/shooter.shots,0.01)
@@ -329,8 +357,8 @@ func _type(types: Dictionary,side: String,code: String) -> Dictionary:
 		var stats := {"side":side,"unit":code,"taken":0,"losses":0}
 		if not _shared_fog():
 			stats.steps = 0
-		if not _shared_fog() and (seat<0 or side==SIDES[seat]):
-			stats.merge({"deployed":0,"arrivals":0,"shots":0,"damage":0,"kills":0})
+		if not _shared_fog() and (seat<0 or side==_colors[seat]):
+			stats.merge({"deployed":0,"arrivals":0,"shots":0,"damage":0,"kills":0,"command_kills":0})
 		elif not fog:
 			stats.merge({"deployed":0,"arrivals":0})
 		types[key] = stats

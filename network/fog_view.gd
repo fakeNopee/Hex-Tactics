@@ -265,7 +265,7 @@ func _valid_transition(result: Dictionary,hit: Dictionary) -> bool:
 				continue
 			if item.has("aboard") and opening:
 				continue
-			if item.has("last") or (_side(id)==seat and (not item.has("pos") or item.left!=config.roster[reserves.types[id]].mp or (not opening and item.facing!=seat*3))):
+			if item.has("last") or (_side(id)==seat and (not item.has("pos") or item.left!=config.roster[reserves.types[id]].mp or (not opening and item.facing!=terrain.inward(seat)))):
 				return false
 		return result.team==first_side and result.turn==1 and result.last_request==0 and result.active==-1 \
 			and not result.paused and result.events.is_empty()
@@ -275,13 +275,16 @@ func _valid_transition(result: Dictionary,hit: Dictionary) -> bool:
 		return _boundary(result,hit)
 	if result.turn!=turn or (team!=seat and (result.active!=-1 or result.paused)):
 		return false
+	if result.events==[{"kind":"control"}]:
+		return team!=seat and not economy.is_empty() and result.units==_previous \
+			and result.economy.control!=economy.control
 	if team==seat and pending_order.get("kind") not in ["purchase","exit"] and not can_act(result.active):
 		return false
 	return _observations_match(result)
 
 func apply_snapshot(result: Dictionary,expected_request: int) -> bool:
 	if result.size()!=10+int(result.has("timing"))+int(result.has("economy"))+int(result.has("decks")) or not result.get("units") is Array or not result.get("events") is Array \
-			or not result.get("paused") is bool or result.events.size()>Codec.MAX_REPORTS:
+			or not result.get("paused") is bool or (not sandbox and result.events.size()>Codec.MAX_REPORTS):
 		return false
 	for key: String in ["revision","rules","turn","team","active","last_request"]:
 		if not result.get(key) is int:
@@ -312,3 +315,14 @@ func apply_snapshot(result: Dictionary,expected_request: int) -> bool:
 	load_contacts(result)
 	last_request = expected_request
 	return true
+
+func _test_projection(public: Host.MatchState) -> Dictionary:
+	var result := Fog.new({},false,[],[],public.team,public).snapshot(seat)
+	result.winner = -1
+	_previous = result.units.duplicate(true)
+	return result
+
+func _resize_memory(size: int) -> void:
+	while _previous.size()<size:
+		_previous.append({})
+	_previous.resize(size)

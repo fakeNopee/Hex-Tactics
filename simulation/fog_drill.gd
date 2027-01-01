@@ -22,12 +22,14 @@ var _observed_action := false
 var _paused := false
 var _fired_by := -1
 var _signature := 0
+# Preserve the original intended route or contact ID for deterministic replay.
+var issued: Dictionary = {}
 
 ## Both the host and local pass-and-play opt into combat. Movement-only
 ## simulations remain available for independent detection tests.
-func _init(settings: Dictionary = {}, combat: bool = false,picks: Array = [],armies: Array = [],first: int = 0) -> void:
+func _init(settings: Dictionary = {}, combat: bool = false,picks: Array = [],armies: Array = [],first: int = 0,initial: Rules = null) -> void:
 	var config := settings.duplicate(true)
-	_state = Battle.new(config,true,picks,armies,first) if combat else Rules.new(config,true,picks,armies,first)
+	_state = initial if initial else (Battle.new(config,true,picks,armies,first) if combat else Rules.new(config,true,picks,armies,first))
 	_observe(_state.units,_contacts)
 	for seat in 2:
 		for id: int in _contacts[seat]:
@@ -51,11 +53,10 @@ func _publish_ids(seat: int,events: Array) -> void:
 			_identify(event.id)
 			event.id = _aliases[event.id]
 
-## Only refresh alongside an allowed observation or turn boundary. An
-## unseen move must never publish another revision or change a prior one.
+## Both seats see control. Payments and command phases remain private.
 func _refresh_economy(seat: int) -> void:
 	if _state.territory:
-		_economies[seat] = _state.territory.summary(_state.units,_state.turn,seat,true,_contacts[seat])
+		_economies[seat] = _state.territory.summary(_state.units,_state.turn,seat)
 
 ## Seeing ground is necessary but insufficient. The target cell contributes
 ## concealment separately from intervening canopy. Neighbors always detect.
@@ -63,9 +64,7 @@ func _detects(observer: Dictionary,target: Dictionary,id: int) -> bool:
 	var distance := Rules.distance(observer.pos,target.pos)
 	if distance <= 1:
 		return true
-	var tuning: Dictionary = _state.config.detection
-	var concealment := _state.terrain.concealment(target.pos,tuning)
-	var limit := int(tuning.base)+int(observer.optics)-int(target.stealth)-concealment
+	var limit := _state.terrain.detection_limit(target.pos,_state.config.detection,observer.optics,target.stealth)
 	if id==_fired_by:
 		limit += _signature
 	if distance > limit:
@@ -135,10 +134,6 @@ static func public_settings(source: Dictionary = {}) -> Dictionary:
 		spec.erase("offset")
 	return settings
 
-## The hidden marker is already part of that seat's filtered turn log.
-func quiet_for(seat: int) -> bool:
-	return _updates[seat].any(func(event: Dictionary) -> bool: return event.kind=="hidden")
-
 func damage_possible() -> bool:
 	return (_state as Battle).damage_possible()
 
@@ -152,7 +147,13 @@ func conclude(reason: Rules.End) -> void:
 		_revisions[seat] += 1
 
 func view() -> View:
-	var board := View.new(public_settings(_state.config),false)
+	return _seat_board(null)
+
+func _seat_board(landscape: Rules.Terrain) -> View:
+	var board := View.new(public_settings(_state.config),false,[],[],0,landscape)
+	if _state.sandbox:
+		board.sandbox = true
+		board.reserves.copy_test_slots(_state.reserves)
 	board.seat = _state.team
 	board.end_reason = _state.end_reason
 	board.reserves.decks[board.seat] = _state.reserves.decks[board.seat].duplicate()
@@ -198,13 +199,13 @@ func snapshot(seat: int) -> Dictionary:
 				piece = {"last":report.pos,"age":_state.turn-report.turn}
 		elif source.team == seat:
 			piece = {"pos":source.pos,"facing":source.facing,"left":source.left}
-			if battle and source.has("primary_ready"):
+			if (battle or _state.sandbox) and source.has("primary_ready"):
 				piece.primary_ready = source.primary_ready
 		elif report.get("live",false):
 			piece = {"pos":report.pos,"facing":source.facing}
 		elif not report.is_empty():
 			piece = {"last":report.pos,"age":_state.turn-report.turn}
-		if battle and piece.has("pos"):
+		if (battle or _state.sandbox) and piece.has("pos"):
 			piece.hp = int(source.hp)
 		pieces.append(piece)
 	var result := {"revision":_revisions[seat],"team":_state.team,"turn":_state.turn,
@@ -254,7 +255,7 @@ func _observe_attack(battle: Battle,updates: Array[Array]) -> void:
 
 ## Resolve reports from the pre-shot contacts. Do not disclose a hit
 ## merely because a different victim was spotted in the same blast.
-func _observe_shell(battle: Battle,updates: Array[Array],observed: Dictionary) -> void:
+func _observe_shell(battle: Battle,updates: Array[Array],trail: Array[Vector2i],sky: Array[int]) -> void:
 	var shot := battle.last_attack
 	_fired_by = shot.changes[0].id
 	_signature = shot.signature
@@ -274,10 +275,10 @@ func _observe_shell(battle: Battle,updates: Array[Array],observed: Dictionary) -
 		if seat==shot.team:
 			report.trail = shot.trail.duplicate()
 		else:
-			for p: Vector2i in shot.trail:
-				if observed.has(p) and (p!=shot.changes[0].pos or _contacts[seat].get(_fired_by,{}).get("live",false)):
-					report.trail.append(p)
-			if not observed.has(shot.pos):
+			report.trail = trail
+			if not trail.is_empty():
+				report.sky = sky
+			if trail.is_empty() or trail.back()!=shot.pos:
 				report.pos = Rules.NONE
 		if report.pos!=Rules.NONE or not report.hits.is_empty() or not report.trail.is_empty() or battle.winner>=0:
 			updates[seat].append(report)
@@ -338,7 +339,9 @@ func submit(command: Dictionary) -> String:
 		accepted.target = _sources[command.target]
 	elif command.kind == "move":
 		# Reject the entire visible plan before consulting any hidden pieces.
-		var plan := view().preview(command.id,command.path,command.reverse)
+		# The transient preview stays inside the simulation. Reuse public
+		# geography so replay never rebuilds an XL map for each step.
+		var plan := _seat_board(_state.terrain).preview(command.id,command.path,command.reverse)
 		if plan.error != "":
 			return plan.error
 		contacts = _contacts.duplicate(true)
@@ -347,23 +350,25 @@ func submit(command: Dictionary) -> String:
 		if paused:
 			accepted.path = command.path.slice(0,steps)
 	# Observe flight while all pre-impact observers are still alive.
-	var observed := {}
+	var trail: Array[Vector2i] = []
+	var sky: Array[int] = []
 	if command.kind=="shell" and battle and command.get("dest") is Vector2i and battle.cells.has(command.dest) \
 			and battle.units[command.id].code=="SPG":
-		for p in Battle.Shell.path(battle,battle.units[command.id].pos,command.dest):
-			if Battle.Shell.observed(battle,1-seat,p):
-				observed[p] = true
+		var spotted: bool = _contacts[1-seat].get(command.id,{}).get("live",false)
+		trail = Battle.Shell.path(battle,battle.units[command.id].pos,command.dest,1-seat,spotted,sky)
 	var first_event := _state.events.size()
 	error = _state.submit(accepted)
 	if error != "":
 		return error
+	if paused or (command.kind=="attack" and command.target!=accepted.target):
+		issued[_state.revision-1] = command.duplicate(true)
 	var other := 1-seat
 	if command.kind == "move":
 		_contacts = contacts
 	elif command.kind == "attack":
 		_observe_attack(battle,updates)
 	elif command.kind=="shell":
-		_observe_shell(battle,updates,observed)
+		_observe_shell(battle,updates,trail,sky)
 	elif command.kind=="exit":
 		# The passenger is now the only active unit. An enemy sees just a
 		# normal sighting, or no revision at all if the squad is hidden.
@@ -404,6 +409,10 @@ func submit(command: Dictionary) -> String:
 		if _contacts[other].get(command.id,{}).get("live",false):
 			# Publishing the opponent's contact ID must leave the owner's ID intact.
 			updates[other].append(event.duplicate())
+	# Moving a stationed command can change public control with no sighting.
+	# Send one marker per order, never one per step or hidden unit.
+	if _state.territory and updates[other].is_empty() and _state.economy.control!=_economies[other].control:
+		updates[other].append({"kind":"control"})
 	if _state.team==seat and command.kind not in ["attack","shell"] and not updates[other].is_empty():
 		_observed_action = true
 	_paused = paused

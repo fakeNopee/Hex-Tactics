@@ -4,6 +4,7 @@ extends RefCounted
 const Route := preload("res://network/drill_route.gd")
 const Invite := preload("res://network/drill_invite.gd")
 const Balance := preload("res://simulation/balance.gd")
+const MAPS := preload("res://simulation/match.gd").MAPS
 const ADDRESS := "127.0.0.1"
 const LOCAL_PORT := 38471
 const DTLS_PORT := 38472
@@ -26,7 +27,7 @@ var encrypted := false
 var online := false
 var _route: Route
 var _resolving := false
-var _expires := 0
+var receiving_map := false
 var _rate_window := 0
 var _messages := 0
 var _hosting := false
@@ -38,14 +39,16 @@ var _partial := PackedByteArray()
 var _total := 0
 var _deadline := 0
 var _attempts := 0
-# Scoped to this admitted connection. Only a committed rematch advances it.
+# A rematch, accepted restore or shared TEST rebuild starts a new stream.
 var match_number := 1
 var crossings := false
+var test_stream := false
 var balance: Balance
 var proposal := PackedInt32Array()
 
 ## The first application packet is fixed bytes, never a decoded Variant.
-## The protocol, mode, build, rules and fixture must agree before admission.
+## Territory games verify the host's public map pool after admission.
+## Ridge Pass keeps the single-fixture handshake.
 static func hello(protocol: int, secure: bool, build: String, rules: int, fixture: String, secret: PackedByteArray, endpoint: String = "") -> PackedByteArray:
 	var tag := "HT/%d/%d/%s/%d/%s" % [protocol,int(secure),build,rules,fixture]
 	if not endpoint.is_empty():
@@ -75,11 +78,11 @@ func start(hosting: bool, code: String, secure: bool, port: int, protocol: int, 
 	if not balance or balance.fingerprint.is_empty():
 		_fail("Invalid local balance settings")
 		return
-	var fixture := balance.fingerprint
+	var fixture := "territory/"+",".join(MAPS.keys()) if crossings else balance.fingerprint
 	var build: String = ProjectSettings.get_setting("application/config/version")
 	_hello = hello(protocol,secure,build,rules,fixture,ticket.secret if secure else code.to_utf8_buffer(),
 		route.endpoint if online else "")
-	if not hosting:
+	if not hosting and not crossings:
 		_hello.append_array(balance.values.to_byte_array())
 		if _hello.size()>MAX_BYTES:
 			_fail("Balance settings too large")
@@ -127,10 +130,10 @@ func _connect_guest(port: int) -> void:
 	_deadline = Time.get_ticks_msec()+(Route.HANDSHAKE_MS if online else TIMEOUT_MS)
 
 func close() -> void:
+	receiving_map = false
 	_partial = PackedByteArray()
 	_total = 0
 	_deadline = 0
-	_expires = 0
 	_resolving = false
 	invitation = ""
 	_hello.clear()
@@ -221,12 +224,12 @@ func _packet(peer: ENetPacketPeer, channel: int) -> void:
 			_dismiss(peer)
 			return
 		var size := _hello.size()
-		if channel!=0 or data.size()>MAX_BYTES or data.size()!=size+4*balance.values.size() \
+		if channel!=0 or data.size()>MAX_BYTES or data.size()!=size+(0 if crossings else 4*balance.values.size()) \
 				or not Crypto.new().constant_time_compare(_hello,data.slice(0,size)):
 			_reject(peer)
 			return
 		var candidate := data.slice(size).to_int32_array()
-		if not balance.valid(candidate):
+		if not crossings and not balance.valid(candidate):
 			_reject(peer)
 			return
 		proposal = candidate
@@ -239,7 +242,6 @@ func _packet(peer: ENetPacketPeer, channel: int) -> void:
 		_deadline = 0
 		if online:
 			_route.handshake_deadline = 0
-			_expires = Time.get_ticks_msec()+Route.SESSION_MS
 		_hello.clear()
 		invitation = ""
 		admitted.emit()
@@ -249,12 +251,17 @@ func _packet(peer: ENetPacketPeer, channel: int) -> void:
 		return
 	if online:
 		var now := Time.get_ticks_msec()
-		if _expires == 0:
-			_expires = now+Route.SESSION_MS
 		if now >= _rate_window:
 			_rate_window = now+1000
 			_messages = 0
-		_messages += 1
+		# Count a validated, ordered multipart test result once. Guest
+		# commands and all ordinary matches retain the normal message rate.
+		# Guest only, between explicit consent and the final strictly ordered
+		# map block. Bad offsets, excess bytes or repeated offers end setup.
+		var block := not _hosting and receiving_map and data.size()>=16 and data.decode_s32(4)==44 \
+			and data.decode_u32(0)==match_number
+		if not block and (_hosting or not test_stream or data.size()<16 or data.decode_s32(4) not in [41,42] or data.decode_s32(12)==0):
+			_messages += 1
 		if _messages > 24:
 			_fail("Too many messages")
 			return
@@ -306,10 +313,9 @@ func _append_part(data: PackedByteArray) -> bool:
 		received.emit(result)
 	return true
 
-func poll() -> void:
+func poll(now: int = Time.get_ticks_msec()) -> void:
 	if not _net:
 		return
-	var now := Time.get_ticks_msec()
 	if _deadline != 0 and now >= _deadline:
 		_fail("Invitation expired" if _hosting else "Connection timed out")
 		return
@@ -325,9 +331,6 @@ func poll() -> void:
 		if not _net:
 			return
 	if online:
-		if _expires and now >= _expires:
-			_fail("One-hour playtest finished")
-			return
 		if _route.handshake_deadline and now >= _route.handshake_deadline:
 			_fail("Join timed out. Host a new invitation.")
 			return

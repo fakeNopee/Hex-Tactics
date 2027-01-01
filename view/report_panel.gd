@@ -83,6 +83,10 @@ func draw(h: Hud,record: Record) -> void:
 	h.panel(_x,_y,1080,4,Hud.LIME)
 	var meta: Dictionary = data.match
 	var title := "MATCH REPORT" if match_count==1 else "MATCH %d / %d" % [match_index+1,match_count]
+	if meta.get("test",false):
+		title = "TEST   /   T%d" % meta.restored_turn
+		if meta.has("balance_revision"):
+			title += "   R%d" % meta.balance_revision
 	_text(h,32,41,title+"    /    "+meta.map.to_upper(),Hud.LIME,21)
 	if match_index>0:
 		h.button(_x+442,_y+22,154,"Previous match")
@@ -137,7 +141,9 @@ func _overview(h: Hud) -> void:
 		_text(h,256,389,"First purchase    "+_turn("first_purchase"))
 		_text(h,612,389,"First out of stock    "+str(funds.get("first_exhausted","—")))
 		var titles := ["Deployment","Opening reserve","Income","Reinforcements","Recovery","Credits left"]
-		var values := [funds.deployment_cost,funds.opening_credits,funds.income,funds.reinforcement_cost,funds.recovery_cost,funds.credits]
+		if meta.has("restored_turn"):
+			titles[0] = "Setup turn" if meta.get("sandbox",false) else "Restored turn"
+		var values := [funds.get("deployment_cost",meta.get("restored_turn")),funds.opening_credits,funds.income,funds.reinforcement_cost,funds.recovery_cost,funds.credits]
 		for i in titles.size():
 			var x := 32+i*171
 			h.panel(_x+x,_y+408,161,84,STRIPE)
@@ -150,12 +156,17 @@ func _overview(h: Hud) -> void:
 		_text(h,32,445,message)
 		if meta.perspective=="Shared" and meta.fog:
 			_text(h,32,483,"Only turn endings and direct hits are shared. Artillery and sightings stay private.")
-	_text(h,32,563,meta.get("reason","Damage counts HP removed. First contact is the first visible enemy in your seat’s view."),Hud.MUTE,16)
+	var note: String = meta.get("reason","")
+	if meta.fog and meta.perspective!="Shared":
+		note += ("    /    " if note!="" else "")+meta.damage_scope
+	if note.is_empty():
+		note = "Damage counts HP removed. First contact is the first visible enemy in your seat’s view."
+	_text(h,32,563,note,Hud.MUTE,16)
 
 func _units(h: Hud) -> void:
-	var titles := ["Side","Type","Start","Arrivals","Steps","Volleys","HP dealt","HP / volley","Kills","HP taken","Lost"]
-	var fields := ["side","unit","deployed","arrivals","steps","shots","damage","hp_per_volley","kills","taken","losses"]
-	var xs := [80,166,245,331,420,507,603,707,800,887,989]
+	var titles := ["Side","Type","Start","Arrivals","Steps","Volleys","HP dealt","HP / volley","Kills","CMD kills","HP taken","Lost"]
+	var fields := ["side","unit","deployed","arrivals","steps","shots","damage","hp_per_volley","kills","command_kills","taken","losses"]
+	var xs := [76,150,219,299,381,462,554,655,739,819,917,1008]
 	for i in titles.size():
 		_cell(h,xs[i],179,titles[i],Hud.MUTE)
 	for i: int in data.units.size():
@@ -167,7 +178,8 @@ func _units(h: Hud) -> void:
 			_cell(h,xs[j],y,str(stats.get(fields[j],"—")),_color(stats.side) if j<2 else Hud.PAPER)
 	if data.units.is_empty():
 		_text(h,32,238,"No units to report from this perspective yet.",Hud.MUTE)
-	_text(h,32,565,"Only observed steps count. A dash means unavailable. Enemy hits never identify a hidden shooter.",Hud.MUTE,16)
+	var scope: String = data.match.get("damage_scope","Only observed steps count.")
+	_text(h,32,565,scope+"  CMD kills are included in kills. A dash means unavailable.",Hud.MUTE,16)
 
 func _detail(row: Dictionary) -> String:
 	match row.event:

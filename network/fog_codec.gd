@@ -1,9 +1,8 @@
 extends RefCounted
 
-## Protocol 36. Byte ordinals address up to 132 disclosed pieces in the
-## sorted public mask. Each report carries its own position. Even allowing
-## seven bytes per piece plus 804 movement reports gives 96+80+924+2412
-## bytes, within four reliable chunks. Hidden slots never carry payloads.
+## Protocol 56. Disclosed ordinals refer to the filtered mask only.
+## Up to 132 units at 8 bytes plus 804 step/spotted/lost events fit in
+## 84+80+1056+2412 bytes. Only non-movement orders use extended tags.
 const Common := preload("res://network/drill_codec.gd")
 const SNAPSHOT := 6
 const HEADER := Common.HEADER
@@ -11,20 +10,11 @@ const CLOCK := 8
 const LAST := 7
 const DEAD := 8
 const RIDER := 15
-const REPORTS := ["step","turned","spotted","lost","hidden","turn","hit","purchased","board","unload","exit","shell"]
+const ESCAPE := 3
+const REPORTS := ["step","spotted","lost","turned","hidden","turn","hit","purchased","board","unload","exit","shell","control"]
 const MAX_REPORTS := 12*(1+66)
 const SLOT_COUNTS := [8,572]
 const MAX_DISCLOSED := 132
-
-## Two signed six-bit axial coordinates, biased by 32. The high four
-## bits of the word hold either friendly MP or the observation kind.
-static func _coords(p: Vector2i) -> int:
-	if p.x< -32 or p.x>=32 or p.y< -32 or p.y>=32:
-		return -1
-	return (p.x+32) | ((p.y+32)<<6)
-
-static func _point(word: int) -> Vector2i:
-	return Vector2i((word&63)-32,((word>>6)&63)-32)
 
 static func encode(packet: Dictionary) -> PackedByteArray:
 	if not packet.has("units"):
@@ -75,7 +65,7 @@ static func encode(packet: Dictionary) -> PackedByteArray:
 				data.encode_s32(at+3,clock)
 			continue
 		if piece.has("last") and not mine and piece.size()==2:
-			var last := _coords(piece.last)
+			var last := Common._hex(piece.last)
 			if last<0 or piece.age<0 or piece.age>2147483647:
 				return PackedByteArray()
 			data.resize(at+7)
@@ -86,37 +76,42 @@ static func encode(packet: Dictionary) -> PackedByteArray:
 		if not piece.has_all(["pos","facing","hp"]) or piece.has("left")!=mine \
 				or piece.size()!=3+int(mine)+int(mine and piece.has("primary_ready")):
 			return PackedByteArray()
-		var pos := _coords(piece.pos)
+		var pos := Common._hex(piece.pos)
 		var left: int = piece.get("left",0)
 		var ready: int = piece.get("primary_ready",0)
 		if pos<0 or piece.hp<1 or piece.hp>15 or piece.facing<0 or piece.facing>5 \
 				or left<0 or left>15 or ready<0 or ready>2147483647:
 			return PackedByteArray()
-		data.resize(at+(7 if ready else 3))
+		data.resize(at+3+int(mine)+(4 if ready else 0))
 		data[at] = (piece.hp<<4)|(piece.facing+1)|(CLOCK if ready else 0)
-		data.encode_u16(at+1,pos|(left<<12))
+		data.encode_u16(at+1,pos)
+		if mine:
+			data[at+3] = left
 		if ready:
-			data.encode_s32(at+3,ready)
+			data.encode_s32(at+4,ready)
 	for event: Dictionary in packet.events:
 		var tag := REPORTS.find(event.kind)
 		var id: int = index[event.id] if event.has("id") else 0
 		var p: Vector2i = event.get("pos",Vector2i.ZERO)
 		if event.kind=="shell":
 			var words_for_shell := Common.shell_words(event)
-			if words_for_shell.is_empty() or words_for_shell.size()>255:
+			if words_for_shell.is_empty() or words_for_shell.size()*4>Common.MAX_RESULT:
 				return PackedByteArray()
-			data.append_array(PackedByteArray([0,words_for_shell.size(),tag<<4]))
+			var length := words_for_shell.size()
+			data.append_array(PackedByteArray([0,length&255,(ESCAPE<<6)|(length>>8),tag]))
 			data.append_array(Common._pack(words_for_shell))
 			continue
 		var hit: bool = event.kind=="hit"
-		if tag<0 or id<0 or id>=count or event.size()!=(1 if event.kind in ["hidden","turn"] else (6 if hit else 3)):
+		if tag<0 or id<0 or id>=count or event.size()!=(1 if event.kind in ["hidden","turn","control"] else (6 if hit else 3)):
 			return PackedByteArray()
-		var coords := _coords(p)
+		var coords := Common._hex(p)
 		if coords<0:
 			return PackedByteArray()
 		data.append(id)
 		data.append(coords&255)
-		data.append((tag<<4)|(coords>>8))
+		data.append((mini(tag,ESCAPE)<<6)|(coords>>8))
+		if tag>=ESCAPE:
+			data.append(tag)
 		if hit:
 			data.append_array(Common._pack([event.turn,event.before,event.remaining]))
 	return data if data.size()<=Common.MAX_RESULT else PackedByteArray()
@@ -174,26 +169,33 @@ static func decode(data: PackedByteArray, receiving_host: bool, roster: Array) -
 				units[id].primary_ready = data.decode_s32(cursor)
 				cursor += 4
 			continue
-		var extended := tag==LAST or (tag&CLOCK)!=0
-		if cursor+(6 if extended else 2)>data.size():
+		if cursor+2>data.size():
 			return {}
 		var word := data.decode_u16(cursor)
-		var left := word>>12
-		var clock := data.decode_s32(cursor+2) if extended else 0
-		cursor += 6 if extended else 2
+		cursor += 2
+		if word>=Common.GRID_SIZE:
+			return {}
 		if tag==LAST:
-			if mine or hp!=0 or left!=0 or clock<0:
+			if mine or hp!=0 or cursor+4>data.size() or data.decode_s32(cursor)<0:
 				return {}
-			units[id] = {"last":_point(word),"age":clock}
+			units[id] = {"last":Common._point(word),"age":data.decode_s32(cursor)}
+			cursor += 4
 			continue
 		var facing := (tag&7)-1
-		if hp==0 or facing<0 or facing>5 or (extended and clock<=0) or (not mine and (left!=0 or extended)):
+		var extended := (tag&CLOCK)!=0
+		if hp==0 or facing<0 or facing>5 or (extended and not mine):
 			return {}
-		var item := {"pos":_point(word),"facing":facing,"hp":hp}
+		var item := {"pos":Common._point(word),"facing":facing,"hp":hp}
 		if mine:
-			item.left = left
+			if cursor>=data.size() or data[cursor]>15:
+				return {}
+			item.left = data[cursor]
+			cursor += 1
 			if extended:
-				item.primary_ready = clock
+				if cursor+4>data.size() or data.decode_s32(cursor)<=0:
+					return {}
+				item.primary_ready = data.decode_s32(cursor)
+				cursor += 4
 		units[id] = item
 	var events: Array[Dictionary] = []
 	for index in w[8]:
@@ -207,15 +209,20 @@ static func decode(data: PackedByteArray, receiving_host: bool, roster: Array) -
 		if cursor+2>data.size():
 			return {}
 		var word := data.decode_u16(cursor)
-		var tag := word>>12
+		var tag := word>>14
 		cursor += 2
-		if tag>=REPORTS.size():
-			return {}
+		if tag==ESCAPE:
+			if cursor>=data.size() or data[cursor]<ESCAPE or data[cursor]>=REPORTS.size():
+				return {}
+			tag = data[cursor]
+			cursor += 1
 		var kind: String = REPORTS[tag]
-		var p := _point(word)
+		if kind!="shell" and (word&Common.POS_MASK)>=Common.GRID_SIZE:
+			return {}
+		var p := Common._point(word)
 		if kind=="shell":
-			var size := word&4095
-			if ordinal!=0 or index!=0 or size>255 or cursor+size*4>data.size():
+			var size := word&Common.POS_MASK
+			if ordinal!=0 or index!=0 or size>4+Common.Blast.MAX_TRAIL+Common.Blast.MAX_HITS or cursor+size*4>data.size():
 				return {}
 			var payload := PackedInt32Array()
 			for i in size:
@@ -225,7 +232,7 @@ static func decode(data: PackedByteArray, receiving_host: bool, roster: Array) -
 			if report.is_empty():
 				return {}
 			events.append(report)
-		elif kind in ["hidden","turn"]:
+		elif kind in ["hidden","turn","control"]:
 			if ordinal!=0 or p!=Vector2i.ZERO:
 				return {}
 			events.append({"kind":kind})

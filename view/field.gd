@@ -14,7 +14,7 @@ const TEAMS := [Color("46bbfa"),Color("fc7060")]
 const NEUTRAL := Color("ffcd64")
 var models: Array[Node3D] = []
 var landscape := Node3D.new()
-var scenery: Dictionary[int,MeshInstance3D] = {}
+var scenery: Dictionary[int,Node3D] = {}
 var mesh_builder: SurfaceTool
 var rng := RandomNumberGenerator.new()
 var map: Terrain
@@ -24,6 +24,15 @@ var borders: Dictionary[String,PackedVector3Array] = {}
 
 static func point(p: Vector2i) -> Vector3:
 	return Vector3(SQ*(p.x+p.y*0.5),0,1.5*p.y)
+
+# The projectile begins at the tip of the SPG barrel, in model space.
+const GUN_MOUNT := Vector3(0.15,0.6,0)
+const GUN_PITCH := deg_to_rad(32)
+const GUN_TIP := 0.935
+
+static func muzzle(facing: int) -> Vector3:
+	var tip := GUN_MOUNT+Vector3.RIGHT.rotated(Vector3.BACK,GUN_PITCH)*GUN_TIP
+	return tip.rotated(Vector3.UP,-facing*PI/3)
 
 static func corner(index: int, radius: float = 1.0) -> Vector3:
 	var angle := (index+0.5)*PI/3.0
@@ -60,9 +69,9 @@ func quad(a: Vector3,b: Vector3,c: Vector3,d: Vector3,col: Color) -> void:
 	triangle(a,b,c,col)
 	triangle(a,c,d,col)
 
-func stripe(p: Vector3,w: float,d: float,col: Color) -> void:
-	var a := Vector3.RIGHT*w/2
-	var b := Vector3.BACK*d/2
+func stripe(p: Vector3,w: float,d: float,col: Color,axis: Vector3 = Vector3.RIGHT) -> void:
+	var a := axis*w/2
+	var b := axis.cross(Vector3.UP)*d/2
 	quad(p-a-b,p+a-b,p+a+b,p-a+b,col)
 
 ## Store just the terrain triangles for picking. Small accents and models
@@ -246,20 +255,25 @@ func _cone(at: Vector3,top: Vector3,radius: float,tint: Color) -> void:
 	for i in range(6):
 		triangle(at+corner(i,radius),at+corner(i+1,radius),top,tint)
 
-func _water(v: Vector3,ground: String) -> void:
+func _water(p: Vector2i,v: Vector3,ground: String) -> void:
 	for side: int in [-1,1]:
 		for i in range(3):
 			var at := v+Vector3(rng.randf_range(-0.3,0.3),0.008,side*(0.46+i*0.07))
 			stripe(at,rng.randf_range(0.13,0.34),0.025,Color("79d0dc"))
 	if ground=="bridge":
-		stripe(v+Vector3.UP*0.01,SQ,0.89,Color("553723"))
+		var axis := Vector3.RIGHT
+		for delta: Vector2i in Rules.DIR:
+			if map.flags(p,p+delta) & Terrain.ROAD:
+				axis = point(delta).normalized()
+				break
+		stripe(v+Vector3.UP*0.01,SQ,0.89,Color("553723"),axis)
 		for i in range(11):
-			stripe(v+Vector3((i-5)*SQ/11,0.024,0),0.137,0.78,Color("f0b566") if i%2 else Color("d59951"))
+			stripe(v+axis*((i-5)*SQ/11)+Vector3.UP*0.024,0.137,0.78,Color("f0b566") if i%2 else Color("d59951"),axis)
 		for side: int in [-1,1]:
-			var rail := v+Vector3(0,0.035,side*0.41)
-			stripe(rail,SQ,0.08,Color("ffda8b"))
+			var rail := v+Vector3.UP*0.035+axis.cross(Vector3.UP)*side*0.41
+			stripe(rail,SQ,0.08,Color("ffda8b"),axis)
 			for i in range(-1,2):
-				var post := rail+Vector3.RIGHT*i*0.72
+				var post := rail+axis*i*0.72
 				_cone(post,post+Vector3.UP*0.16,0.082,Color("613c29"))
 	elif ground=="ford":
 		for i in range(-3,4):
@@ -301,10 +315,16 @@ func _tower(at: Vector3) -> void:
 	stripe(at+Vector3.UP*0.962,0.26,0.26,Color("f6ce77"))
 
 func _detail(p: Vector2i,tint: Color) -> void:
+	var style := map.cells[p].style
+	if map.preset.has("workshop"):
+		rng.seed = int(map.preset.seed)+p.x*997+p.y*9176+style*1103515245
+	_decoration(p,tint)
+
+func _decoration(p: Vector2i,tint: Color) -> void:
 	var v := point(p)
 	var cell := map.cells[p]
 	if cell.water():
-		_water(v,cell.ground)
+		_water(p,v,cell.ground)
 		return
 	for j in range(0 if cell.road else 7):
 		var t := v+Vector3(rng.randf_range(-0.40,0.40),0.006,rng.randf_range(-0.40,0.40))
@@ -355,10 +375,10 @@ func build(state: RefCounted) -> void:
 	mat.roughness = 1.0
 	mat.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	# Batch trees and rocks by elevation so they move with their pad
-	# without getting shorter when the player lowers the camera.
-	var details: Dictionary[int,SurfaceTool] = {}
+	# Finish one region at a time so distant scenery can be culled and
+	# even the XL forest never needs a single board-sized mesh builder.
 	for group: Array in regions.values():
+		var details: Dictionary[int,SurfaceTool] = {}
 		var region := SurfaceTool.new()
 		region.begin(Mesh.PRIMITIVE_TRIANGLES)
 		for p: Vector2i in group:
@@ -377,16 +397,42 @@ func build(state: RefCounted) -> void:
 			mesh_builder = details[cell.level]
 			_detail(p,tint)
 		_attach(landscape,region,mat)
-	for level: int in details:
-		scenery[level] = _attach(self,details[level],mat)
-		scenery[level].position.y = (level-1)*RISE
+		for level: int in details:
+			if not scenery.has(level):
+				scenery[level] = Node3D.new()
+				add_child(scenery[level])
+				scenery[level].position.y = (level-1)*RISE
+			_attach(scenery[level],details[level],mat)
 	mesh_builder = null
-	for u: Dictionary in state.units:
+	reset_models(state)
+
+func reset_models(state: RefCounted) -> void:
+	for model in models:
+		model.free()
+	models.clear()
+	extend_models(state)
+
+## TEST battles grow their public slot list at each turn boundary.
+## Leave existing meshes intact when adding spare slots or editing a unit.
+func extend_models(state: RefCounted) -> void:
+	for i in range(models.size(),state.units.size()):
 		var vehicle := Node3D.new()
 		add_child(vehicle)
 		models.append(vehicle)
+		var u: Dictionary = state.units[i]
 		if u.has("pos"):
-			make_model(vehicle,u.code,TEAMS[u.team])
+			make_model(vehicle,u.code,TEAMS[state.color_id(u.team)])
+
+func sync_editor(state: RefCounted) -> void:
+	for i in models.size():
+		var u: Dictionary = state.units[i]
+		var model := models[i]
+		if model.get_child_count()==0:
+			continue
+		if u.has("pos") and model.get_meta("kind")==u.code and model.get_meta("tint")==TEAMS[state.color_id(u.team)]:
+			continue
+		for child in model.get_children():
+			child.free()
 
 func box(root: Node3D, at: Vector3, dims: Vector3, tint: Color) -> void:
 	var item := MeshInstance3D.new()
@@ -400,6 +446,8 @@ func box(root: Node3D, at: Vector3, dims: Vector3, tint: Color) -> void:
 	item.position = at
 
 func make_model(root: Node3D, kind: String, tint: Color) -> void:
+	root.set_meta("kind",kind)
+	root.set_meta("tint",tint)
 	var dark := Color("19292c")
 	var body := tint.darkened(0.25)
 	if kind=="ATGM":
@@ -467,8 +515,8 @@ func make_model(root: Node3D, kind: String, tint: Color) -> void:
 		box(root,Vector3(0.16,0.56,0),Vector3(0.20,0.24,0.32),dark)
 		var mount := Node3D.new()
 		root.add_child(mount)
-		mount.position = Vector3(0.15,0.6,0)
-		mount.rotation.z = deg_to_rad(32)
+		mount.position = GUN_MOUNT
+		mount.rotation.z = GUN_PITCH
 		box(mount,Vector3(0.44,0,0),Vector3(0.88,0.085,0.085),dark)
 		box(mount,Vector3(0.15,0,0),Vector3(0.30,0.14,0.14),body)
 		box(mount,Vector3(0.87,0,0),Vector3(0.13,0.13,0.14),tint)

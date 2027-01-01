@@ -2,7 +2,7 @@
   "name": "Three Crossings",
   "size": 31,
   "budget": 200,
-  "clock": {"seconds":420,"increment":3,"pass_increment":0,"capped":true,"allowance_ms":200,"suggest_after":10},
+  "clock": {"seconds":420,"increment":3,"pass_increment":0,"capped":true,"allowance_ms":200},
   "recovery": {"hp":2,"percent":50},
   "copies": {"MBT":4,"REC":8,"INF":12,"CMD":6,"ATGM":6,"SCT":8,"HAT":4,"IFV":6,"SPG":2},
   "offsets": {"MBT":[-9,0],"REC":[-10,2],"INF":[-12,0],"CMD":[-13,-2]},

@@ -9,6 +9,11 @@ enum Weapon { AUTO, AP, HE, MG, RIFLES, LIGHT_AT, MISSILE, AC }
 class Round:
 	var in_range: bool
 	var reloading := false
+	var min_range: int
+	var max_range: int
+	var nominal: int
+	var cap: int
+	var cover_percent: int
 	var penetration: int
 	var base: int
 	var points: int # In ten-thousandths of an HP, after cover.
@@ -27,6 +32,7 @@ var fire_facing: int
 var hp: int
 var remaining: int
 var damage: int # Includes overkill.
+var subtotal: int # In SCALE units, after any per-weapon rounding.
 var ap: Round
 var autocannon: Round
 var he: Round
@@ -38,7 +44,7 @@ var shooter: String
 var signature := 0
 var _rounds: Array[Round]
 var _rounding: String
-var _per_weapon: bool
+var per_weapon: bool
 
 static func _base(profile: Dictionary,penetration: int,resistance: int) -> int:
 	if resistance<0:
@@ -113,7 +119,7 @@ func _init(config: Dictionary,terrain: Rules.Terrain,origin: Vector2i,facing: in
 		armor = int(unit.armor[sector])
 	cover = terrain.cover(target,unit.vehicle)
 	_rounding = config.damage.rounding
-	_per_weapon = config.damage.per_weapon
+	per_weapon = config.damage.per_weapon
 	var gun: Dictionary = config.tank_gun
 	var distance := Rules.distance(origin,target)
 	if shooter in ["MBT","INF","REC","HAT","IFV"]:
@@ -146,16 +152,21 @@ func _init(config: Dictionary,terrain: Rules.Terrain,origin: Vector2i,facing: in
 
 func _round(profile: Dictionary,limits: Dictionary,distance: int) -> Round:
 	var result := Round.new()
-	result.in_range = distance>=limits.min_range and distance<=limits.max_range
+	result.min_range = int(limits.min_range)
+	result.max_range = int(limits.max_range)
+	result.in_range = distance>=result.min_range and distance<=result.max_range
 	if not result.in_range:
 		return result
-	result.penetration = int(profile.penetration)
+	result.nominal = int(profile.penetration)
+	result.penetration = result.nominal
+	result.cap = int(profile.cap)
+	result.cover_percent = int(profile.cover_percent)
 	result.signature = int(profile.signature)
 	if profile.has("bonus_interval"):
 		@warning_ignore("integer_division")
 		result.penetration += (int(limits.max_range)-distance)/int(profile.bonus_interval)
 	result.base = _base(profile,result.penetration,-1 if sector.is_empty() else armor)
-	result.points = result.base*(SCALE-cover*int(profile.cover_percent))
+	result.points = result.base*(SCALE-cover*result.cover_percent)
 	return result
 
 func _hp(points: int) -> int:
@@ -278,23 +289,24 @@ func can_leave(hp_after: int) -> bool:
 		for i in range(_rounds.size()):
 			var shot := _rounds[i]
 			if (mask & (1<<i)) and shot.available():
-				sum += _contribution(shot)
+				sum += contribution(shot)
 		if maxi(0,hp-_damage(sum))==hp_after:
 			return true
 	return false
 
-func _contribution(shot: Round) -> int:
-	return _hp(shot.points) if _per_weapon else shot.points
+func contribution(shot: Round) -> int:
+	return _hp(shot.points) if per_weapon else shot.points
 
 func _damage(sum: int) -> int:
-	return sum if _per_weapon else _hp(sum)
+	return sum if per_weapon else _hp(sum)
 
 func _total() -> void:
 	var sum := 0
 	signature = 0
 	for shot in _rounds:
 		if shot.selected:
-			sum += _contribution(shot)
+			sum += contribution(shot)
 			signature = maxi(signature,shot.signature)
+	subtotal = sum*SCALE if per_weapon else sum
 	damage = _damage(sum)
 	remaining = maxi(0,hp-damage)

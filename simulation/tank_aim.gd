@@ -25,6 +25,7 @@ var planned := false
 var reloading := false
 var contacts: Dictionary[Vector2i,Dictionary] = {}
 var coverage: Dictionary[Vector2i,bool] = {}
+var range_edges: Array[Vector2i] = []
 var terrain: Terrain
 var gun: Dictionary
 var shooter: String
@@ -95,6 +96,8 @@ func _init(board: Rules,id: int,route: Array = [],reverse: bool = false,ally: in
 		var distance := Rules.distance(origin,p)
 		if distance>=min_range and distance<=max_range and p!=origin and (shooter=="SPG" or inspect(p).status==Status.CLEAR):
 			coverage[p] = true
+			if shooter=="SPG" and (distance==min_range or distance==max_range):
+				range_edges.append(p)
 	# Finish terrain coverage before attaching any observed targets.
 	for unit in board.units:
 		if unit.team!=board.team and unit.has("pos"):

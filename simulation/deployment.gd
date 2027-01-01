@@ -146,11 +146,11 @@ func edit(kind: int,id: int = -1,p: Vector2i = NONE,commit: bool = true) -> Stri
 		var slots := reserves.available(units,team,id)
 		if slots.is_empty():
 			return "Out of stock"
-		next[slots[0]] = _placement(id,p,team*3)
+		next[slots[0]] = _placement(id,p,terrain.inward(team))
 	elif not next.has(id):
 		return "Select a deployed unit"
 	elif kind==Edit.MOVE:
-		var place := _placement(reserves.types[id],p,next[id].get("facing",team*3))
+		var place := _placement(reserves.types[id],p,next[id].get("facing",terrain.inward(team)))
 		if place==next[id]:
 			return "Already here"
 		next[id] = place

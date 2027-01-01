@@ -9,9 +9,14 @@ const Deck := Reserves.Deck
 const Recovery := preload("res://simulation/recovery.gd")
 const Territory := preload("res://simulation/territory.gd")
 const BASE_DATA := "res://data/drill.json"
-const CROSSINGS_DATA := "res://data/three_crossings.json"
+const MAPS := {
+	"Mud Valley":"res://data/mud_valley.json",
+	"Mud Valley XL":"res://data/mud_valley_xl.json",
+	"Three Crossings":"res://data/three_crossings.json",
+}
 const BLOCKED := -1
 const TRANSPORT := ["board","unload","exit"]
+var sandbox := false
 var config: Dictionary
 var terrain: Terrain
 var reserves: Reserves
@@ -29,27 +34,57 @@ var active := -1
 var turn := 1
 var revision := 0
 # A non-combat finish changes no pieces, orders, turns or payments.
-enum End { NONE, TIME, AGREEMENT, EXHAUSTED }
-const END_TEXT := ["","Time expired","Draw by agreement","Neither side can deal damage"]
+enum End { NONE, TIME, EXHAUSTED, FIRST_SEAT_SURRENDERED, SECOND_SEAT_SURRENDERED }
+const END_TEXT := ["","Time expired","Neither side can deal damage"]
 var end_reason := End.NONE
 var width: int
 var height: int
 var occupied: Dictionary = {}
 
+## Private ownership uses stable seat indices. Public colors follow the
+## physical starting sector even when the host plays Red.
+const SIDE_NAMES := ["Blue","Red"]
+
+func color_id(player: int) -> int:
+	return 1-player if terrain.preset.get("swap_starts",false) else player
+
+func side_name(player: int) -> String:
+	return SIDE_NAMES[color_id(player)]
+
+func end_text() -> String:
+	if end_reason in [End.FIRST_SEAT_SURRENDERED,End.SECOND_SEAT_SURRENDERED]:
+		return side_name(1-decision_winner(end_reason))+" surrendered"
+	return END_TEXT[end_reason]
+
+## Either network seat can concede regardless of whose clock is running.
+func decision_winner(reason: End) -> int:
+	match reason:
+		End.FIRST_SEAT_SURRENDERED: return 1
+		End.SECOND_SEAT_SURRENDERED: return 0
+		End.TIME: return 1-team
+		End.EXHAUSTED: return Deck.DRAW
+	return -1
+
 ## Keep the small Ridge Pass scenario as the default simulation fixture.
-## The playable scene selects its map once, before creating any boards.
-static func fixture(crossings: bool = false) -> Dictionary:
+static func fixture(crossings: bool = false,valley: bool = false) -> Dictionary:
+	return map_fixture(("Mud Valley" if valley else "Three Crossings") if crossings else "Ridge Pass")
+
+static func map_fixture(title: String) -> Dictionary:
+	if title!="Ridge Pass" and not MAPS.has(title):
+		return {}
 	var raw: Variant = JSON.parse_string(FileAccess.get_file_as_string(BASE_DATA))
 	if not raw is Dictionary or not raw.get("roster") is Array or not raw.get("terrain") is Dictionary:
 		return {}
 	var data: Dictionary = raw
-	if crossings:
-		var layout_data: Variant = JSON.parse_string(FileAccess.get_file_as_string(CROSSINGS_DATA))
+	if MAPS.has(title):
+		var layout_data: Variant = JSON.parse_string(FileAccess.get_file_as_string(MAPS[title]))
 		if not layout_data is Dictionary or not data.get("reinforcements") is Array:
 			return {}
 		var layout: Dictionary = layout_data
-		data.columns = layout.size
-		data.rows = layout.size
+		if layout.get("name")!=title:
+			return {}
+		data.columns = layout.width if layout.has("width") else layout.size
+		data.rows = layout.height if layout.has("height") else layout.size
 		data.roster.append_array(data.reinforcements)
 		for spec: Dictionary in data.roster:
 			if not spec.get("reserve_only",false):
@@ -60,11 +95,11 @@ static func fixture(crossings: bool = false) -> Dictionary:
 	data.erase("reinforcements")
 	return data
 
-func _init(settings: Dictionary = {}, deploy: bool = true, picks: Array = [],armies: Array = [],first: int = 0) -> void:
+func _init(settings: Dictionary = {}, deploy: bool = true, picks: Array = [],armies: Array = [],first: int = 0,landscape: Terrain = null) -> void:
 	config = settings if not settings.is_empty() else fixture()
 	width = maxi(15, int(config.columns))
 	height = maxi(11, int(config.rows))
-	terrain = Terrain.new(config.terrain,width,height)
+	terrain = landscape if landscape else Terrain.new(config.terrain,width,height)
 	reserves = Reserves.new(config.roster)
 	if not deploy:
 		return
@@ -86,7 +121,7 @@ func _init(settings: Dictionary = {}, deploy: bool = true, picks: Array = [],arm
 			if side == 1:
 				p = -p
 			var u := spec.duplicate(true)
-			u.merge({"pos":p, "team":side, "facing":side*3, "left":int(u.mp)})
+			u.merge({"pos":p, "team":side, "facing":terrain.inward(side), "left":int(u.mp)})
 			occupied[p] = units.size()
 			units.append(u)
 	for id in range(units.size(),reserves.types.size()):
@@ -113,6 +148,29 @@ func label(p: Vector2i) -> String:
 		letters = String.chr(65+(col-1)%26) + letters
 		col = floori((col-1)/26.0)
 	return letters + str(p.y+floori(height/2.0)+1)
+
+## Inverse of label, independent of the current camera or starting side.
+func point_for_label(value: String) -> Vector2i:
+	var text := value.to_upper()
+	var col := 0
+	var row := 0
+	for i in text.length():
+		var c := text.unicode_at(i)
+		if c>=65 and c<=90 and row==0:
+			col = col*26+c-64
+			if col>width:
+				return NONE
+		elif col>0 and c>=48 and c<=57:
+			row = row*10+c-48
+			if row==0 or row>height:
+				return NONE
+		else:
+			return NONE
+	if row==0:
+		return NONE
+	var r := row-1-floori(height/2.0)
+	var p := Vector2i(col-1-floori(width/2.0)-terrain.row_shift(r),r)
+	return p if cells.has(p) else NONE
 
 ## An embarked squad keeps its original slot, HP and absolute reload turn.
 ## Only it references the carrier. There is no second ground occupant.
@@ -175,6 +233,8 @@ func _advance_turn() -> void:
 	team = 1-team
 	active = -1
 	turn += 1
+	if sandbox:
+		extend_test_slots(team)
 	var refreshed: Array[int] = []
 	for index in range(units.size()):
 		var u := units[index]
@@ -393,7 +453,7 @@ func purchase_error(index: int,spawn: int,cargo: int = -1) -> String:
 		if reserves.available(units,team,cargo).is_empty():
 			return "Out of stock"
 		total += int(config.roster[cargo].price)
-	if economy.credits<total:
+	if not sandbox and economy.credits<total:
 		return "Insufficient credits"
 	var p := terrain.spawns[spawn]
 	if occupied.has(p) or terrain.entry_error(p,spec.mobility)!="":
@@ -404,17 +464,19 @@ func _purchase(index: int,spawn: int,cargo: int) -> void:
 	var id := reserves.available(units,team,index)[0]
 	var unit: Dictionary = config.roster[index].duplicate(true)
 	var p := terrain.spawns[spawn]
-	unit.merge({"team":team,"pos":p,"left":int(unit.mp),"facing":spawn*3})
+	unit.merge({"team":team,"pos":p,"left":int(unit.mp),"facing":terrain.inward(spawn)})
 	units[id] = unit
 	occupied[p] = id
-	territory.credits[team] -= int(unit.price)
+	if not sandbox:
+		territory.credits[team] -= int(unit.price)
 	territory.relocated(id,turn)
 	if cargo>=0:
 		var rider := reserves.available(units,team,cargo)[0]
 		var squad: Dictionary = config.roster[cargo].duplicate(true)
 		squad.merge({"team":team,"aboard":id})
 		units[rider] = squad
-		territory.credits[team] -= int(squad.price)
+		if not sandbox:
+			territory.credits[team] -= int(squad.price)
 	active = id
 	_record("purchased",[id])
 
@@ -540,3 +602,16 @@ func _accept(command: Dictionary) -> void:
 	accepted.rules = rules_revision()
 	orders.append(accepted)
 	revision += 1
+
+## One additional slot of every type per friendly activation, whether or
+## not a purchase occurred. Slot layout cannot signal a hidden purchase.
+func extend_test_slots(side: int) -> void:
+	for i in config.roster.size():
+		var code: String = config.roster[i].code
+		if code=="CMD" and territory:
+			territory._ready_after[units.size()] = 0
+		reserves.add_test_slot(side,i)
+		units.append({"team":side,"code":code})
+
+func clock_settings() -> Dictionary:
+	return terrain.preset.clock.merged({"seconds":0},true) if sandbox else terrain.preset.clock

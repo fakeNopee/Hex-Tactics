@@ -13,6 +13,7 @@ const ROLES := {
 }
 var _settings: Dictionary
 var seat: int
+var side_id: int
 var network: bool
 var fog: bool
 var locked := false
@@ -27,6 +28,7 @@ var _camera := Camera3D.new()
 
 func _init(settings: Dictionary,side: int,connected: bool,with_fog: bool) -> void:
 	seat = side
+	side_id = 1-side if settings.terrain.get("swap_starts",false) else side
 	network = connected
 	fog = with_fog
 	_settings = settings
@@ -64,7 +66,7 @@ func _inspect(index: int) -> void:
 	_camera.size = 1.85 if code=="SPG" else 1.48 if code in ["MBT","CMD","IFV"] else 1.28
 	_camera.look_at_from_position(Vector3(3,3.8,5)+at,at)
 	var field: Field = get_parent().field
-	field.make_model(_model,code,Field.TEAMS[seat])
+	field.make_model(_model,code,Field.TEAMS[side_id])
 	render_target_update_mode = SubViewport.UPDATE_ONCE
 
 func can_add() -> bool:
@@ -93,10 +95,14 @@ func edit(key: String) -> void:
 					cards.remove_at(i)
 					return
 
+func can_unlock() -> bool:
+	return (handoff and seat==1) or (network and locked and not other_ready)
+
 func shortcut(key: Key) -> String:
 	match key:
 		KEY_ENTER,KEY_KP_ENTER: return "Ready" if handoff else "Lock deck"
 		KEY_ESCAPE: return "Leave" if network else "Cancel"
+		KEY_U: return "Unlock deck" if can_unlock() else ""
 		KEY_SPACE: return "Add card"
 		KEY_BACKSPACE: return "Remove "+str(cards.size()-1)
 	if key>=KEY_1 and key<KEY_1+roster.size():
@@ -106,21 +112,28 @@ func shortcut(key: Key) -> String:
 func draw(ui: Hud) -> void:
 	var x := (ui.size.x-1320)/2
 	var y := (ui.size.y-810)/2
-	var color: Color = Field.TEAMS[seat]
-	var player := "Blue" if seat==0 else "Red"
+	var color: Color = Field.TEAMS[side_id]
+	var player: String = Hud.Rules.SIDE_NAMES[side_id]
 	ui.panel(0,0,ui.size.x,ui.size.y,BASE)
 	if handoff:
-		ui.label(x+660,y+341,"THREE CROSSINGS    /    DECK SELECTION",17,Hud.MUTE,true)
-		ui.label(x+660,y+407,"Pass to Red",44,color,true)
-		ui.label(x+660,y+453,"Blue’s deck is locked. Only Red should see the next screen.",19,Hud.PAPER,true)
+		ui.label(x+660,y+341,_settings.terrain.name.to_upper()+"    /    DECK SELECTION",17,Hud.MUTE,true)
+		ui.label(x+660,y+407,"Pass to "+player,44,color,true)
+		ui.label(x+660,y+453,"Only "+player+" should see the next screen.",19,Hud.PAPER,true)
 		ui.button(x+540,y+498,240,"Ready",true,"    Enter")
+		if can_unlock():
+			ui.button(x+540,y+566,240,"Unlock deck",false,"    U")
+			ui.label(x+660,y+637,"Return to Blue to edit their picks.",16,Hud.MUTE,true)
 		return
 	ui.panel(x,y+5,6,65,color)
-	ui.label(x+22,y+23,"THREE CROSSINGS     /     "+("NETWORK" if network else "LOCAL")+"     /     "+("FOG OF WAR" if fog else "FULL VISIBILITY"),15,Hud.MUTE)
+	ui.label(x+22,y+23,_settings.terrain.name.to_upper()+"     /     "+("NETWORK" if network else "LOCAL")+"     /     "+("FOG OF WAR" if fog else "FULL VISIBILITY"),15,Hud.MUTE)
 	ui.label(x+20,y+65,player+" deck",35,Hud.PAPER)
 	if network:
+		var link: Hud.Session = ui.host.session
+		if link.room.allowed(link):
+			ui.button(x+258,y+33,207,"Sandbox",link.room.wants.has(true),
+				"   /   Withdraw" if link.room.wants[seat] else "   /   Join" if link.room.wants[1-seat] else "")
 		if ui.host.session.match_number>1:
-			var first := "Blue" if ui.host.session.view.first_side==0 else "Red"
+			var first: String = ui.host.session.view.side_name(ui.host.session.view.first_side)
 			var summary := "Match %d    /    %s moves first" % [ui.host.session.match_number,first]
 			ui.label(x+490,y+60,summary,17,Hud.CYAN)
 			if not locked:
@@ -136,13 +149,20 @@ func draw(ui: Hud) -> void:
 	var status := Deck.error(roster,cards)
 	var note := Deck.warning(cards) if status=="" else status
 	if locked:
-		ui.label(x,y+770,"Deck locked. "+("Starting match…" if other_ready else "Waiting for your opponent…"),22,Hud.LIME)
+		ui.label(x,y+770,"Deck locked. "+("Starting deployment…" if other_ready else "Waiting for your opponent…"),22,Hud.LIME)
+		if can_unlock():
+			ui.button(x+764,y+748,254,"Unlock deck",false,"    U")
 		return
 	ui.label(x,y+758,note if note!="" else "Ready to deploy",20,Hud.AMBER if note!="" else Hud.LIME)
-	ui.label(x,y+791,"Repeat any card to add its stock. Keep at least one command.",16,Hud.MUTE)
+	if network and ui.host.session.room.allowed(ui.host.session):
+		ui.label(x,y+791,"Sandbox opens an empty, shared editor when both opt in. Your cards stay private.",16,Hud.MUTE)
+	else:
+		ui.label(x,y+791,"Repeat any card to add its stock. Keep at least one command.",16,Hud.MUTE)
 	ui.button(x+764,y+748,110,"Clear")
 	ui.button(x+888,y+748,130,"Starter")
-	if status.is_empty():
+	if network and ui.host.session.room.wants[seat]:
+		ui.label(x+1176,y+776,"Waiting for shared setup…",16,Hud.CYAN,true)
+	elif status.is_empty():
 		ui.button(x+1032,y+748,288,"Lock deck",true,"    Enter")
 	else:
 		ui.panel(x+1032,y+748,288,42,TILE)

@@ -71,7 +71,7 @@ func _valid_hit(result: Dictionary,hit: Dictionary) -> bool:
 	var terminal: bool = result.winner!=-1
 	if result.turn!=turn+int(not terminal) or result.team!=(team if terminal else 1-team):
 		return false
-	if hit.remaining==0 and units[target].code=="CMD":
+	if not sandbox and hit.remaining==0 and units[target].code=="CMD":
 		# The owner and full boards can count surviving commands. A fog
 		# attacker cannot rule out a previously unseen purchase.
 		var uncertain := result.has("paused") and team==seat
@@ -122,9 +122,9 @@ static func _killed(shot: Dictionary,id: int) -> bool:
 ## The shooter knows the exact target. A defender under fog may receive
 ## just part of the evidence. Never require a guessed launch position.
 func _valid_shell(result: Dictionary,shot: Dictionary) -> bool:
-	if revision<0 or shot.size()!=5 or not shot.get("turn") is int or shot.turn!=turn \
+	if revision<0 or shot.size()!=5+int(shot.has("sky")) or not shot.get("turn") is int or shot.turn!=turn \
 			or not shot.get("pos") is Vector2i or not shot.get("hits") is Array or not shot.get("trail") is Array \
-			or shot.hits.size()>Shell.MAX_HITS or shot.trail.size()>Shell.MAX_RANGE*2+1 or result.active!=-1 \
+			or shot.hits.size()>Shell.MAX_HITS or shot.trail.size()>Shell.MAX_TRAIL or result.active!=-1 \
 			or result.winner not in [-1,0,1,Deck.DRAW] or result.turn!=turn+int(result.winner<0) \
 			or result.team!=(1-team if result.winner<0 else team):
 		return false
@@ -153,12 +153,30 @@ func _valid_shell(result: Dictionary,shot: Dictionary) -> bool:
 				break
 		if not possible:
 			return false
+	if shot.has("sky")!=(incoming and not shot.trail.is_empty()) or (shot.has("sky") and \
+			(not shot.sky is Array or shot.sky.size()!=shot.trail.size())):
+		return false
 	var seen := {}
-	for p: Variant in shot.trail:
+	for i in shot.trail.size():
+		var p: Variant = shot.trail[i]
 		if not p is Vector2i or not cells.has(p) or seen.has(p):
 			return false
-		if incoming and not Shell.observed(self,seat,p):
-			return false
+		if incoming:
+			if not shot.sky[i] is int:
+				return false
+			var sample: int = shot.sky[i]
+			var band := sample&~Shell.BREAK
+			if band<0 or band>Shell.MAX_BAND or (band==0)!=(p==shot.pos):
+				return false
+			if sample&Shell.BREAK:
+				if i==0:
+					return false
+			elif i>0 and distance(p,shot.trail[i-1])!=1:
+				return false
+			# Test the highest point in the disclosed band. Exact heights
+			# would let a defender reconstruct the hidden ends of the arc.
+			if not Shell.observed(self,seat,p,-1 if band==0 else band*Shell.BAND*100):
+				return false
 		seen[p] = true
 	if incoming and known and (shot.trail.is_empty() or shot.trail.back()!=shot.pos):
 		return false
@@ -196,6 +214,8 @@ func _valid_shell(result: Dictionary,shot: Dictionary) -> bool:
 		if d<config.howitzer.min_range or d>config.howitzer.max_range \
 				or gun.facing!=Gun.Volley.firing_direction(shot.pos-gun.pos,units[shooter].get("facing",gun.facing)):
 			return false
+	if sandbox:
+		return result.winner==-1
 	for side in 2:
 		var survived := false
 		for id: int in reserves.commands[side]:
@@ -302,8 +322,7 @@ func _visible_recovery(result: Dictionary,id: int,hp: int) -> bool:
 	if zone not in terrain.homes:
 		return false
 	var i := terrain.income.keys().find(zone)
-	var allowed := [team,Territory.Owner.UNKNOWN] if result.has("paused") else [team]
-	if economy.control[i] not in allowed or result.economy.control[i] not in allowed:
+	if economy.control[i]!=team or result.economy.control[i]!=team:
 		return false
 	var maximum := int(config.roster[reserves.types[id]].hp)
 	return item.hp==mini(maximum,hp+int(terrain.preset.recovery.hp))
@@ -313,8 +332,8 @@ func _valid_combat(result: Dictionary,hit: Dictionary,work: Recovery) -> bool:
 	if result.has("timing"):
 		if seat!=1 or terrain.income.is_empty() or not result.timing is Array:
 			return false
-		var timer := MatchClock.new(terrain.preset.clock,first_side)
-		if not timer.valid_words(result.timing,result.has("paused"),result.turn):
+		var timer := MatchClock.new(clock_settings(),first_side)
+		if not timer.valid_words(result.timing,result.has("paused")):
 			return false
 	if winner>=0 or not result.get("winner") is int or not _valid_arrivals(result):
 		return false
@@ -324,7 +343,9 @@ func _valid_combat(result: Dictionary,hit: Dictionary,work: Recovery) -> bool:
 	if disclose and (not result.decks is Array or not Deck.valid_pair(config.roster,result.decks) \
 			or result.decks[seat]!=reserves.decks[seat]):
 		return false
-	if not terrain.income.is_empty() and not _fits_deck(result,disclose):
+	if sandbox and result.winner!=-1:
+		return false
+	if not sandbox and not terrain.income.is_empty() and not _fits_deck(result,disclose):
 		return false
 	if hit.is_empty():
 		if result.winner==Deck.DRAW:
@@ -353,7 +374,7 @@ func _valid_combat(result: Dictionary,hit: Dictionary,work: Recovery) -> bool:
 				return false
 			continue
 		var sighting := result.has("paused") and _side(id)!=seat and revision>=0 and not units[id].has("pos")
-		if not item.get("hp") is int or item.hp<=0 or item.hp>config.roster[reserves.types[id]].hp:
+		if not item.get("hp") is int or item.hp<=0 or (not sandbox and item.hp>config.roster[reserves.types[id]].hp):
 			return false
 		if work.payments.has(id):
 			hp = work.payments[id].remaining
@@ -373,13 +394,18 @@ func _valid_combat(result: Dictionary,hit: Dictionary,work: Recovery) -> bool:
 ## A non-combat finish follows the last validated snapshot on the same
 ## stream. Never replace the battlefield with host-only information.
 func conclude(reason: End,decks: Array) -> bool:
-	if winner>=0 or revision<0 or terrain.income.is_empty() or not Deck.valid_pair(config.roster,decks) \
-			or decks[seat]!=reserves.decks[seat] or not _fits_deck({"units":units,"events":[],"decks":decks},true):
+	if winner>=0 or decision_winner(reason)<0 or revision<0 or terrain.income.is_empty():
+		return false
+	if sandbox:
+		if reason not in [End.FIRST_SEAT_SURRENDERED,End.SECOND_SEAT_SURRENDERED] or decks!=[[],[]]:
+			return false
+	elif not Deck.valid_pair(config.roster,decks) or decks[seat]!=reserves.decks[seat] \
+			or not _fits_deck({"units":units,"events":[],"decks":decks},true):
 		return false
 	if reason==End.EXHAUSTED and Host.Battle.can_still_fight(self):
 		return false
 	reserves.decks[1-seat] = decks[1-seat].duplicate()
-	winner = 1-team if reason==End.TIME else Deck.DRAW
+	winner = decision_winner(reason)
 	end_reason = reason
 	revision += 1
 	impact.clear()
@@ -590,7 +616,7 @@ func _valid_opening(result: Dictionary,fog: bool) -> bool:
 				return false
 		else:
 			if fog:
-				# The two painted areas on Three Crossings are farther apart
+				# The two painted deployment areas are farther apart
 				# than the maximum detection range.
 				return false
 			enemy_budget -= int(spec.price)
@@ -648,7 +674,7 @@ func _valid_arrivals(result: Dictionary) -> bool:
 		var index := reserves.types[id]
 		var spawn := terrain.spawns.find(item.pos)
 		var available := reserves.available(units,team,index) if own else reserves.unused(units,team,index)
-		if spawn<0 or item.facing!=spawn*3 or occupied.has(item.pos) or available.is_empty() or available[0]!=id:
+		if spawn<0 or item.facing!=terrain.inward(spawn) or occupied.has(item.pos) or available.is_empty() or available[0]!=id:
 			return false
 		if economy.control[terrain.income.keys().find(terrain.homes[spawn])]!=team:
 			return false
@@ -693,7 +719,7 @@ func _valid_economy(result: Dictionary,fog: bool,work: Recovery) -> bool:
 		var id: int = commands[i]
 		var own: Dictionary = result.units[id]
 		var zone := terrain.cells[own.pos].zone if own.has("pos") else ""
-		var previous: int = economy.phases[i] if revision>=0 else Territory.Phase.OUTSIDE
+		var previous: int = economy.phases[i] if revision>=0 and i<economy.phases.size() else Territory.Phase.OUTSIDE
 		if not data.phases[i] is int or data.phases[i]!=_command_phase(result,id,zone,fog,previous):
 			return false
 		if data.phases[i]==Territory.Phase.STATIONED:
@@ -711,21 +737,25 @@ func _valid_economy(result: Dictionary,fog: bool,work: Recovery) -> bool:
 		var owner: Variant = data.control[i]
 		var contributors: int = stationed.get(zones[i],0)
 		var visible: int = seen.get(zones[i],0)
-		if not owner is int or owner not in [seat,1-seat,Territory.Owner.CONTESTED,
-				Territory.Owner.UNKNOWN if fog else Territory.Owner.NEUTRAL]:
+		if not owner is int or owner not in [seat,1-seat,Territory.Owner.CONTESTED,Territory.Owner.NEUTRAL]:
 			return false
-		if owner==seat or owner==Territory.Owner.CONTESTED:
-			if contributors==0:
+		if revision<0 and opening:
+			var home := terrain.homes.find(zones[i])
+			if owner!=home: # Non-home sectors start neutral (-1).
 				return false
-		if owner==1-seat and visible==0:
+		elif revision>=0 and result.turn==turn and result.winner<0 and economy.control[i]!=owner:
+			# During an activation only the acting side can lose a contribution.
+			var before: int = economy.control[i]
+			if before!=team and not (before==Territory.Owner.CONTESTED and owner==1-team):
+				return false
+		if owner==Territory.Owner.NEUTRAL and contributors>0:
+			return false
+		if owner in [seat,Territory.Owner.CONTESTED] and contributors==0:
 			return false
 		if owner==Territory.Owner.CONTESTED:
 			hidden -= maxi(0,contributors-visible)
 		elif owner==1-seat:
 			hidden -= maxi(0,contributors+1-visible)
-		elif owner!=seat and contributors>0:
-			# A hidden majority can outnumber one of our stationed commands.
-			hidden -= contributors+1
 		if hidden<0:
 			return false
 	var expected: int
@@ -736,7 +766,7 @@ func _valid_economy(result: Dictionary,fog: bool,work: Recovery) -> bool:
 	if revision>=0 and team==seat:
 		if result.turn==turn+1:
 			expected += Territory.income(terrain,data.control,seat)
-		elif pending_order.get("kind")=="purchase":
+		elif not sandbox and pending_order.get("kind")=="purchase":
 			expected -= int(config.roster[pending_order.index].price)
 			if pending_order.has("cargo"):
 				expected -= int(config.roster[pending_order.cargo].price)
@@ -810,3 +840,51 @@ func apply_snapshot(view: Dictionary, expected_request: int) -> bool:
 	else:
 		events.append_array(view.events.duplicate(true))
 	return true
+
+## The agreed public setup is projected once, before the first private
+## order. No opponent order log, cooldown or authority is retained.
+func start_test(public: Host.MatchState) -> void:
+	sandbox = true
+	first_side = public.team
+	reserves.copy_test_slots(public.reserves)
+	_health.clear()
+	for index in reserves.types:
+		_health.append(int(config.roster[index].hp))
+	var result := _test_projection(public)
+	_accept_combat(result,{})
+	load_contacts(result)
+
+func _test_projection(public: Host.MatchState) -> Dictionary:
+	var pieces := []
+	for u in public.units:
+		var piece := {}
+		for key: String in ["pos","facing","hp","aboard","primary_ready","left"]:
+			if u.has(key) and (u.team==seat or key not in ["left","primary_ready"]):
+				piece[key] = u[key]
+		pieces.append(piece)
+	return {"turn":public.turn,"team":public.team,"units":pieces,"winner":-1,"revision":0,"active":-1,
+		"paused":false,"events":[],"economy":public.territory.summary(public.units,public.turn,seat)}
+
+func _resize_memory(_size: int) -> void:
+	pass
+
+func apply_test(result: Dictionary,expected: int) -> bool:
+	if not sandbox or not result.get("turn") is int or result.turn not in [turn,turn+1]:
+		return false
+	if result.turn==turn:
+		return apply_snapshot(result,expected)
+	var size := units.size()
+	var commands := reserves.commands[1-team].size()
+	extend_test_slots(1-team)
+	_resize_memory(units.size())
+	for i in config.roster.size():
+		_health.append(int(config.roster[i].hp))
+	if apply_snapshot(result,expected):
+		return true
+	units.resize(size)
+	_health.resize(size)
+	reserves.types.resize(size)
+	reserves.sides.resize(size)
+	reserves.commands[1-team].resize(commands)
+	_resize_memory(size)
+	return false

@@ -2,6 +2,7 @@ extends RefCounted
 
 ## A complete match preset. Only values in the schema can differ. The layout,
 ## stock, identities, other settings and ordered schema must match at admission.
+const Shell := preload("res://simulation/howitzer.gd")
 var fixture: Dictionary
 var fingerprint := ""
 var error := ""
@@ -19,7 +20,6 @@ func _init(settings: Dictionary) -> void:
 		_group("terrain.clock",["increment","pass_increment"],0,600)
 		_choice("terrain.clock","capped",[false,true])
 		_group("terrain.clock",["allowance_ms"],0,1000)
-		_group("terrain.clock",["suggest_after"],0,1000)
 		_group("terrain.recovery",["hp"],1,15)
 		_group("terrain.recovery",["percent"],0,100)
 	_group("",["road_cost","turn_cost"],1,12)
@@ -51,7 +51,7 @@ func _init(settings: Dictionary) -> void:
 			"squad.light_at","atgm.missile","atgm.rifles","suppressed_rifles","heavy_squad.rifles","heavy_squad.light_at","autocannon","howitzer"]:
 		if key not in ["tank_gun.ap","tank_gun.he"]:
 			_ranges[key] = _fields.size()
-			_group(key,["min_range","max_range"],3 if key=="howitzer" else 1,32 if key=="howitzer" else 20)
+			_group(key,["min_range","max_range"],3 if key=="howitzer" else 1,Shell.MAX_RANGE if key=="howitzer" else 20)
 		if key!="tank_gun":
 			_group(key,["infantry","cap","penetration","signature"],0,60)
 			_group(key,["cover_percent"],0,100)

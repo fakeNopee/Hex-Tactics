@@ -9,6 +9,7 @@ var commands: Array[Array] = [[],[]]
 var opening: int
 var decks: Array[Array] = [[],[]]
 var _roster: Array
+var sandbox := false
 
 func _init(roster: Array) -> void:
 	_roster = roster
@@ -36,6 +37,8 @@ func deployed(id: int) -> bool:
 ## capacity as evidence of available stock.
 func available(units: Array,side: int,index: int) -> Array[int]:
 	var spec: Dictionary = _roster[index]
+	if sandbox:
+		return unused(units,side,index)
 	var stock := decks[side].count(spec.code)*int(spec.get("copies",1))
 	return unused(units,side,index,stock)
 
@@ -52,3 +55,24 @@ func unused(units: Array,side: int,index: int,limit: int = -1) -> Array[int]:
 		if not units[id].has("pos") and not units[id].has("hp"):
 			ids.append(id)
 	return ids
+
+func reset_test() -> void:
+	sandbox = true
+	types.clear()
+	sides.clear()
+	opening = 0
+	for side in 2:
+		commands[side].clear()
+		decks[side] = Deck.catalogue(_roster)
+
+func add_test_slot(side: int,index: int) -> void:
+	if _roster[index].code=="CMD":
+		commands[side].append(types.size())
+	sides.append(side)
+	types.append(index)
+
+func copy_test_slots(source: RefCounted) -> void:
+	reset_test()
+	types = source.types.duplicate()
+	sides = source.sides.duplicate()
+	commands = source.commands.duplicate(true)

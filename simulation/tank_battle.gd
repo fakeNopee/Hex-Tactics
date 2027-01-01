@@ -4,7 +4,7 @@ extends "res://simulation/match.gd"
 ## observation layer must verify detection before forwarding an attack.
 const Gun := preload("res://simulation/tank_aim.gd")
 const Shell := Gun.Shell
-const COMBAT_REVISION := 19
+const COMBAT_REVISION := 22
 const SCOUT_FIELDS := ["id","target","suppressed"]
 const VEHICLE_FIELDS := ["id","target","ammo","mg"]
 const ATGM_FIELDS := ["id","target","missile","rifles"]
@@ -12,8 +12,17 @@ const SQUAD_FIELDS := ["id","target","rifles","light_at","mg"]
 var winner := -1
 var last_attack: Dictionary = {}
 
+# The confirmed opening and preset changes let local tests reconstruct the
+# exact branch, including a test saved again after a balance comparison.
+var test_setup := PackedInt32Array()
+var opening_armies: Array = []
+var opening_side := 0
+var preset_changes: Dictionary = {}
+
 func _init(settings: Dictionary = {},deploy: bool = true,picks: Array = [],armies: Array = [],first: int = 0) -> void:
 	super(settings,deploy,picks,armies,first)
+	opening_armies = armies.duplicate(true)
+	opening_side = first
 	if deploy and not picks.is_empty() and Deck.unarmed(reserves.decks[0]) and Deck.unarmed(reserves.decks[1]):
 		winner = Deck.DRAW
 
@@ -22,7 +31,7 @@ func _init(settings: Dictionary = {},deploy: bool = true,picks: Array = [],armie
 ## Use optimistic damage against every possible enemy type. An uncertain
 ## route, temporary shortage or blocked spawn must never force a draw.
 func damage_possible() -> bool:
-	return can_still_fight(self)
+	return sandbox or can_still_fight(self)
 
 ## On a filtered board, only known living units and one's own stock can
 ## contradict a draw. A command on both sides is guaranteed during play.
@@ -55,10 +64,10 @@ static func can_still_fight(board: Gun.Rules) -> bool:
 	return false
 
 func conclude(reason: End) -> void:
-	if winner>=0 or reason==End.NONE:
+	if winner>=0 or decision_winner(reason)<0:
 		return
 	end_reason = reason
-	winner = 1-team if reason==End.TIME else Deck.DRAW
+	winner = decision_winner(reason)
 	revision += 1
 
 func rules_revision() -> int:
@@ -76,7 +85,7 @@ func can_act(id: int) -> bool:
 
 func last_command(target: int) -> bool:
 	var defender := units[target]
-	if defender.code!="CMD" or not defender.has("pos"):
+	if sandbox or defender.code!="CMD" or not defender.has("pos"):
 		return false
 	for index in range(units.size()):
 		var unit := units[index]
@@ -188,7 +197,7 @@ func _shell(command: Dictionary,id: int) -> String:
 	for piece in units:
 		if piece.code=="CMD" and piece.has("pos"):
 			alive[piece.team] = true
-	if not alive[0] or not alive[1]:
+	if not sandbox and (not alive[0] or not alive[1]):
 		winner = Deck.DRAW if alive[0]==alive[1] else int(alive[1])
 	active = -1
 	if winner<0:

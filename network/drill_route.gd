@@ -14,7 +14,6 @@ const PER_SECOND := 128
 const BUFFER_BYTES := 65536
 const LOOKUP_MS := 8000
 const HANDSHAKE_MS := 15000
-const SESSION_MS := 60*60*1000
 
 var endpoint := ""
 var label := PackedByteArray()

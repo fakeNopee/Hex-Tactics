@@ -2,6 +2,7 @@ extends RefCounted
 
 ## Public static map, shared by local play, host authority and seat previews.
 ## The editable fixture uses axial [q,r] coordinates for terrain and edges.
+const Layout := preload("res://simulation/map_layout.gd")
 const ROAD := 1
 const CLIFF := 2
 const LEVELS := ["Valley","Plains","Hills","Highlands","Mountains"]
@@ -14,6 +15,7 @@ class Cell:
 	var level := 1
 	var dense := false
 	var tower := false
+	var style := 0
 	var road := false
 	var zone := ""
 	var spawn := -1
@@ -45,22 +47,35 @@ func row_shift(r: int) -> int:
 
 func _init(data: Dictionary, width: int, height: int) -> void:
 	preset = data
+	if data.has("workshop"):
+		_workshop(data.workshop)
+		return
 	for y in range(height):
 		var r := y - floori(height/2.0)
 		var prev := Vector2i.ZERO
 		for x in range(width):
 			var p := Vector2i(x - floori(width/2.0) - row_shift(r),r)
 			cells[p] = Cell.new()
-			if preset.has("north"):
+			if preset.has("tiles"):
+				cells[p].paint(preset.palette[preset.tiles[y][x]])
+			elif preset.has("north"):
 				var row: String = preset.north[y if r<=0 else height-1-y]
 				cells[p].paint(preset.palette[row[x if r<=0 else width-1-x]])
 			if preset.center_road and r == 0 and x > 0:
 				_connect(prev,p,ROAD)
 			prev = p
-	# Mirror the map around the axial origin just like the second army.
+	if preset.has("starts"):
+		for zone: Dictionary in preset.zones:
+			_zone(zone.name,zone,1)
+		for side in 2:
+			_start(side,preset.starts[side].runs,preset.starts[side].spawn,1)
+	# Three Crossings mirrors the northern half around the axial origin.
 	for signum: int in ([1,-1] if preset.mirror else [1]):
-		if preset.has("zones"):
-			_paint_areas(signum)
+		if preset.has("zones") and not preset.has("starts"):
+			var side := int(signum<0)
+			for area: Dictionary in preset.zones:
+				_zone(area.names[side],area,signum)
+			_start(side,preset.deployment,preset.spawn,signum)
 		for patch: Dictionary in preset.patches:
 			for coords: Array in patch.hexes:
 				var p := Vector2i(int(coords[0]),int(coords[1]))*signum
@@ -69,21 +84,71 @@ func _init(data: Dictionary, width: int, height: int) -> void:
 		_chains(preset.roads,ROAD,signum)
 		_chains(preset.cliffs,CLIFF,signum)
 
+## Compiled from a validated, data-only editor document. Store each road
+## once so the same link is used for movement and rendering in both directions.
+func _workshop(raw: Dictionary) -> void:
+	var layout := Layout.new()
+	layout.width = raw.width
+	layout.height = raw.height
+	layout.base = raw.base
+	layout.tiles = PackedInt32Array(raw.tiles)
+	for zone: Array in raw.zones:
+		income[zone[0]] = zone[1]
+	for i in layout.width*layout.height:
+		var p := layout.point(i)
+		var tile := Cell.new()
+		cells[p] = tile
+		var kind := layout.read(i,Layout.KIND)
+		tile.ground = Layout.GROUND[kind]
+		tile.dense = kind==Layout.DENSE
+		tile.tower = kind==Layout.TOWER
+		tile.level = layout.read(i,Layout.HEIGHT)
+		tile.style = layout.read(i,Layout.STYLE)
+		var sector := layout.read(i,Layout.ZONE)
+		if sector>=0:
+			tile.zone = raw.zones[sector][0]
+		tile.deployment = layout.read(i,Layout.DEPLOY)
+		if tile.deployment>=0 and preset.get("swap_starts",false):
+			tile.deployment = 1-tile.deployment
+	for side in 2:
+		var p := layout.point(raw.spawns[side])
+		_start(side,[],[p.x,p.y],1)
+	for i in layout.width*layout.height:
+		var roads := layout.read(i,Layout.ROAD)
+		var cliffs := layout.read(i,Layout.CLIFF)
+		if not (roads|cliffs):
+			continue
+		var p := layout.point(i)
+		for d in 3:
+			if roads&(1<<d):
+				_connect(p,p+Layout.DIR[d],ROAD)
+			if cliffs&(1<<d):
+				_connect(p,p+Layout.DIR[d],CLIFF)
+
 ## Public geography only. The runs are [row, first q, last q] inclusive.
-func _paint_areas(signum: int) -> void:
-	var side := int(signum<0)
-	for area: Dictionary in preset.zones:
-		income[area.names[side]] = int(area.income)
-		for run: Array in area.runs:
-			for q in range(int(run[1]),int(run[2])+1):
-				cells[Vector2i(q,int(run[0]))*signum].zone = area.names[side]
-	for run: Array in preset.deployment:
+func _zone(title: String,area: Dictionary,signum: int) -> void:
+	income[title] = int(area.income)
+	for run: Array in area.runs:
+		for q in range(int(run[1]),int(run[2])+1):
+			cells[Vector2i(q,int(run[0]))*signum].zone = title
+
+func _start(side: int,runs: Array,point: Array,signum: int) -> void:
+	# Colors and player identities stay fixed. Only the two home assignments move.
+	if preset.get("swap_starts",false):
+		side = 1-side
+	for run: Array in runs:
 		for q in range(int(run[1]),int(run[2])+1):
 			cells[Vector2i(q,int(run[0]))*signum].deployment = side
-	spawns[side] = Vector2i(int(preset.spawn[0]),int(preset.spawn[1]))*signum
+	spawns[side] = Vector2i(int(point[0]),int(point[1]))*signum
 	var spawn := cells[spawns[side]]
 	spawn.spawn = side
 	homes[side] = spawn.zone
+
+## Face toward the center from the actual spawn, even after capture.
+func inward(side: int) -> int:
+	if income.is_empty():
+		return side*3
+	return 3 if spawns[side].x*2+spawns[side].y>0 else 0
 
 static func key(a: Vector2i,b: Vector2i) -> Vector4i:
 	return Vector4i(a.x,a.y,b.x,b.y) if a < b else Vector4i(b.x,b.y,a.x,a.y)
@@ -120,7 +185,7 @@ func entry_error(p: Vector2i,mobility: String) -> String:
 		return "Infantry only at ford"
 	return ""
 
-## Both ends of a bridge are on its east-west road. Check the source
+## Bridges only connect along their painted road edges. Check the source
 ## as well as the destination, including reverse travel and either swap leg.
 func crossing_error(a: Vector2i,b: Vector2i,mobility: String) -> String:
 	var edge := flags(a,b)
@@ -130,7 +195,7 @@ func crossing_error(a: Vector2i,b: Vector2i,mobility: String) -> String:
 	if error!="":
 		return error
 	if cells[a].ground=="bridge" or cells[b].ground=="bridge":
-		if a.y!=b.y or (edge & ROAD)==0:
+		if (edge & ROAD)==0:
 			return "Use the bridge road"
 	return entry_error(a,mobility)
 
@@ -266,6 +331,11 @@ func concealment(p: Vector2i,tuning: Dictionary) -> int:
 	var amount := int(tuning.buildings if cell.ground=="buildings" else tuning.dense if cell.dense else tuning.light)
 	return maxi(0,amount-int(tuning.road_reduction)) if cell.road else amount
 
+## Quiet detection budget shared with the public observer profile. The
+## authority alone applies any temporary firing signature for a real unit.
+func detection_limit(p: Vector2i,tuning: Dictionary,optics: int,stealth: int) -> int:
+	return int(tuning.base)+optics-stealth-concealment(p,tuning)
+
 func cover(p: Vector2i,vehicle: bool) -> int:
 	var cell := cells[p]
 	var rates: Dictionary = preset.cover
@@ -307,15 +377,17 @@ static func _obstacle(cell: Cell,ray: int,ticks: int,canopy: int) -> Obstacle:
 
 ## Use the same scan for the range overlay and detailed profile. Only
 ## the inspector needs a full list of spans beyond the first obstruction.
-func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool = true,foot: bool = false,target_foot: bool = false) -> bool:
+func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool = true,foot: bool = false,
+		target_foot: bool = false,altitude: int = -1) -> bool:
 	var path := _geometry(b-a)
 	var both := bool(preset.sight.edge_requires_both)
 	var eye := roundi(float(preset.sight.eye_height)*100)
 	var canopy := roundi(float(preset.sight.canopy_height)*100) if forest else 0
 	var start := elevation(a,foot)
 	var finish := elevation(b,target_foot)
-	var slope := (finish-start)*100
 	var origin := start*100+eye
+	# Airborne targets supply their absolute height in hundredths of a level.
+	var slope := altitude-origin if altitude>=0 else (finish-start)*100
 	var steps := distance(a,b)
 	var extra := 0
 	var dense := 0
@@ -388,6 +460,10 @@ func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool 
 		trace.cost = steps+extra
 		return trace.visible()
 	return true
+
+func sees_shell(a: Vector2i,b: Vector2i,base: int,foot: bool,altitude: int) -> bool:
+	var budget := vision_range(a,base,foot)
+	return distance(a,b)<=budget and _scan(a,b,budget,null,true,foot,false,altitude)
 
 func vision_range(p: Vector2i,base: int,foot: bool = false) -> int:
 	return base + maxi(0,elevation(p,foot)-1)*int(preset.sight.bonus_per_level)
