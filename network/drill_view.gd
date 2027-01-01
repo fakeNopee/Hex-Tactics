@@ -1,15 +1,17 @@
 extends "res://simulation/seat_view.gd"
 
 ## Only static definitions and the local seat's permitted results feed previews.
+const MatchClock := preload("res://simulation/match_clock.gd")
 const Host := preload("res://simulation/drill_host.gd")
 const Gun := Host.Battle.Gun
+const Shell := Gun.Shell
 const Plan := preload("res://simulation/deployment.gd")
 var opening: Plan
 var first_side := 0
 var last_request := 0
 var pending_order: Dictionary = {}
-# All damage in this drill is direct and witnessed by both participants.
-# Track confirmed HP across lost sightings without restoring hidden poses.
+# Blind hits and recovery can change a lost contact's health in either
+# direction. Keep confirmed casualties final across all future sightings.
 var _health: Array[int] = []
 var _identified: Dictionary[int,bool] = {}
 
@@ -39,7 +41,7 @@ func _matches_shooter(id: int,result: Dictionary,hit: Dictionary) -> bool:
 	var old := units[id]
 	if (_side(id)==seat or not result.has("paused")) and not old.has("pos"):
 		return false
-	if _health[id]==0 or active not in [-1,id] or not Gun.armed(old.code):
+	if _health[id]==0 or active not in [-1,id] or not Gun.armed(old.code) or old.code=="SPG":
 		return false
 	var current: Dictionary = result.units[id]
 	if team==seat:
@@ -78,7 +80,7 @@ func _valid_hit(result: Dictionary,hit: Dictionary) -> bool:
 		for id: int in reserves.commands[1-team]:
 			if id==target or _health[id]==0:
 				continue
-			if units[id].has("pos") or _identified.has(id):
+			if units[id].has("pos") or (not uncertain and _identified.has(id)):
 				survivor = true
 			elif uncertain:
 				possible = true
@@ -106,52 +108,260 @@ func _valid_hit(result: Dictionary,hit: Dictionary) -> bool:
 			return true
 	return false
 
-## Shared by both modes. The only legal health change is the reported
-## victim's. Reload clocks change only when the owner fires a cannon or missile.
-func _valid_combat(result: Dictionary,hit: Dictionary) -> bool:
+static func _after_hit(shot: Dictionary,id: int,before: int) -> int:
+	if shot.get("id")==id:
+		return shot.remaining
+	for victim: Dictionary in shot.get("hits",[]):
+		if victim.id==id:
+			return victim.remaining
+	return before
+
+static func _killed(shot: Dictionary,id: int) -> bool:
+	return _after_hit(shot,id,1)==0
+
+## The shooter knows the exact target. A defender under fog may receive
+## just part of the evidence. Never require a guessed launch position.
+func _valid_shell(result: Dictionary,shot: Dictionary) -> bool:
+	if revision<0 or shot.size()!=5 or not shot.get("turn") is int or shot.turn!=turn \
+			or not shot.get("pos") is Vector2i or not shot.get("hits") is Array or not shot.get("trail") is Array \
+			or shot.hits.size()>Shell.MAX_HITS or shot.trail.size()>Shell.MAX_RANGE*2+1 or result.active!=-1 \
+			or result.winner not in [-1,0,1,Deck.DRAW] or result.turn!=turn+int(result.winner<0) \
+			or result.team!=(1-team if result.winner<0 else team):
+		return false
+	var fog := result.has("paused")
+	var incoming := fog and team!=seat
+	var known: bool = shot.pos!=NONE
+	if (known and not cells.has(shot.pos)) or (not known and not incoming):
+		return false
+	var victims := {}
+	for hit: Variant in shot.hits:
+		if not hit is Dictionary or hit.size()!=4 or not hit.get("id") is int or hit.id<0 or hit.id>=units.size() \
+				or victims.has(hit.id) or not hit.get("pos") is Vector2i or not units[hit.id].has("pos") \
+				or hit.pos!=units[hit.id].pos or not hit.get("before") is int or hit.before!=_health[hit.id] \
+				or not hit.get("remaining") is int or hit.remaining<0 or hit.remaining>=hit.before:
+			return false
+		victims[hit.id] = true
+	if known:
+		if shot.hits!=Shell.hits(self,shot.pos):
+			return false
+	elif not shot.hits.is_empty():
+		# There must be a single possible blast explaining every visible loss.
+		var possible := false
+		for p: Vector2i in cells:
+			if distance(shot.hits[0].pos,p)<=Shell.MAX_RADIUS and Shell.hits(self,p)==shot.hits:
+				possible = true
+				break
+		if not possible:
+			return false
+	var seen := {}
+	for p: Variant in shot.trail:
+		if not p is Vector2i or not cells.has(p) or seen.has(p):
+			return false
+		if incoming and not Shell.observed(self,seat,p):
+			return false
+		seen[p] = true
+	if incoming and known and (shot.trail.is_empty() or shot.trail.back()!=shot.pos):
+		return false
+	var shooter := -1
+	if not incoming:
+		if shot.trail.is_empty() or shot.trail!=Shell.path(self,shot.trail[0],shot.pos):
+			return false
+		shooter = occupied.get(shot.trail[0],-1)
+		if shooter<0 or units[shooter].code!="SPG" or _side(shooter)!=team or active not in [-1,shooter]:
+			return false
+		if team==seat and (pending_order.get("kind")!="shell" or pending_order.get("id")!=shooter \
+				or pending_order.get("dest")!=shot.pos or units[shooter].get("primary_ready",0)>turn):
+			return false
+	var changed := -1
+	for id in units.size():
+		var old := units[id]
+		var item: Dictionary = result.units[id]
+		if not item.has("pos"):
+			if old.has("pos") and not _killed(shot,id) and (not fog or _side(id)==seat):
+				return false
+			continue
+		if old.get("pos",item.pos)!=item.pos:
+			return false
+		if old.get("facing")!=item.facing:
+			if changed!=-1 or _side(id)!=team or old.code!="SPG" or (not incoming and id!=shooter):
+				return false
+			changed = id
+	if incoming:
+		shooter = changed
+	if known and shooter>=0:
+		var gun: Dictionary = result.units[shooter]
+		if not gun.has("pos"):
+			return false
+		var d := distance(gun.pos,shot.pos)
+		if d<config.howitzer.min_range or d>config.howitzer.max_range \
+				or gun.facing!=Gun.Volley.firing_direction(shot.pos-gun.pos,units[shooter].get("facing",gun.facing)):
+			return false
+	for side in 2:
+		var survived := false
+		for id: int in reserves.commands[side]:
+			if units[id].has("pos") and not _killed(shot,id):
+				survived = true
+		var eliminated: bool = result.winner in [Deck.DRAW,1-side]
+		if survived and eliminated:
+			return false
+		if not survived and not eliminated and (side==seat or not fog):
+			return false
+	return true
+
+## Count only contacts disclosed to this seat, including those lost during
+## the move. They must fit some six-card deck with a command, even before reveal.
+func _fits_deck(result: Dictionary,disclose: bool) -> bool:
+	var seen := _identified.duplicate()
+	for event: Variant in result.events:
+		if event is Dictionary and event.get("kind")=="spotted" and event.get("id") is int:
+			seen[event.id] = true
+	var counts := {}
+	var required := 1
+	for id in result.units.size():
+		if _side(id)==seat:
+			continue
+		var item: Dictionary = result.units[id]
+		if not seen.has(id) and not item.has("hp") and not item.has("last"):
+			continue
+		var spec: Dictionary = config.roster[reserves.types[id]]
+		var prior: int = counts.get(spec.code,0)
+		if prior%int(spec.copies)==0 and (spec.code!="CMD" or prior>0):
+			required += 1
+		if required>Deck.LIMIT or (disclose and prior>=result.decks[1-seat].count(spec.code)*int(spec.copies)):
+			return false
+		counts[spec.code] = prior+1
+	return true
+
+## Cargo is a relation between one living infantry slot and one friendly
+## carrier. The fog opponent never receives a manifest, even on a kill.
+func _valid_manifest(result: Dictionary,hit: Dictionary) -> bool:
+	var loaded := {}
+	for id in result.units.size():
+		var item: Dictionary = result.units[id]
+		if item.has("aboard"):
+			if not item.aboard is int or (result.has("paused") and _side(id)!=seat):
+				return false
+			var carrier: int = item.aboard
+			if carrier<0 or carrier>=result.units.size() or loaded.has(carrier) or _side(carrier)!=_side(id) \
+					or config.roster[reserves.types[id]].vehicle or config.roster[reserves.types[carrier]].code!="IFV" \
+					or not result.units[carrier].has("pos"):
+				return false
+			loaded[carrier] = true
+		if revision<0:
+			continue
+		var old := units[id]
+		if old.get("aboard")==item.get("aboard"):
+			continue
+		if old.has("aboard") and _killed(hit,old.aboard):
+			if item.get("hp")!=0:
+				return false
+			continue
+		if result.events.is_empty() or not result.events[0] is Dictionary:
+			return false
+		var event: Dictionary = result.events[0]
+		if event.get("kind")=="purchased" and item.get("aboard")==result.active and not old.has("hp"):
+			continue
+		if event.get("kind") not in TRANSPORT or event.get("id")!=id or _side(id)!=team:
+			return false
+	return true
+
+## Only the owner can verify private orders and their exact payments.
+## Work on a detached queue until the whole result has passed validation.
+func _project_recovery(result: Dictionary,hit: Dictionary,work: Recovery) -> bool:
+	if revision<0 or terrain.income.is_empty():
+		return pending_order.get("kind")!="recover"
+	if not result.get("economy") is Dictionary or not result.economy.get("control") is Array \
+			or result.economy.control.size()!=terrain.income.size():
+		return false
+	var control: Array = result.economy.control
+	var paying: bool = result.turn==turn+1 and team==seat and result.winner<0
+	var funds: int = economy.credits
+	if paying:
+		funds += Territory.income(terrain,control,seat)
+	work.jobs = recovery.jobs.duplicate(true)
+	if pending_order.get("kind")=="recover":
+		var id: int = pending_order.get("id",-1)
+		if not paying or recovery_error(id)!="" or not hit.is_empty():
+			return false
+		work.start(id,turn,units[id].hp)
+	work.interrupt(pending_order)
+	for id: int in work.jobs.keys():
+		if _after_hit(hit,id,_health[id])!=_health[id]:
+			work.jobs.erase(id)
+	work.resolve(terrain,reserves,config.roster,result.units,control,seat if paying else -1,turn,funds)
+	return true
+
+## A visible opponent may finish an installment at their own turn end.
+## Their order, budget and payment history are never disclosed.
+func _visible_recovery(result: Dictionary,id: int,hp: int) -> bool:
+	var item: Dictionary = result.units[id]
+	if revision<0 or terrain.income.is_empty() or team==seat or _side(id)!=team or result.turn!=turn+1 \
+			or result.winner>=0 or hp!=_health[id] or not item.has("pos") or units[id].get("pos")!=item.pos:
+		return false
+	var zone := terrain.cells[item.pos].zone
+	if zone not in terrain.homes:
+		return false
+	var i := terrain.income.keys().find(zone)
+	var allowed := [team,Territory.Owner.UNKNOWN] if result.has("paused") else [team]
+	if economy.control[i] not in allowed or result.economy.control[i] not in allowed:
+		return false
+	var maximum := int(config.roster[reserves.types[id]].hp)
+	return item.hp==mini(maximum,hp+int(terrain.preset.recovery.hp))
+
+## Combat can remove a carrier and its squad in the same revision.
+func _valid_combat(result: Dictionary,hit: Dictionary,work: Recovery) -> bool:
+	if result.has("timing"):
+		if seat!=1 or terrain.income.is_empty() or not result.timing is Array:
+			return false
+		var timer := MatchClock.new(terrain.preset.clock,first_side)
+		if not timer.valid_words(result.timing,result.has("paused"),result.turn):
+			return false
 	if winner>=0 or not result.get("winner") is int or not _valid_arrivals(result):
 		return false
 	var disclose: bool = result.winner>=0 and not terrain.income.is_empty()
 	if disclose!=result.has("decks"):
 		return false
-	if disclose:
-		if not result.decks is Array or not Deck.valid_pair(config.roster,result.decks) or result.decks[seat]!=reserves.decks[seat]:
-			return false
-		var counts := {}
-		for id in result.units.size():
-			var item: Dictionary = result.units[id]
-			if _side(id)==seat:
-				continue
-			var spec: Dictionary = config.roster[reserves.types[id]]
-			if not _identified.has(id) and not item.has("hp") and not item.has("last"):
-				continue
-			counts[spec.code] = counts.get(spec.code,0)+1
-			if counts[spec.code]>result.decks[1-seat].count(spec.code)*int(spec.copies):
-				return false
+	if disclose and (not result.decks is Array or not Deck.valid_pair(config.roster,result.decks) \
+			or result.decks[seat]!=reserves.decks[seat]):
+		return false
+	if not terrain.income.is_empty() and not _fits_deck(result,disclose):
+		return false
 	if hit.is_empty():
 		if result.winner==Deck.DRAW:
 			if not disclose or revision>=0 or not Deck.unarmed(result.decks[0]) or not Deck.unarmed(result.decks[1]):
 				return false
-		elif result.winner!=-1 or pending_order.get("kind")=="attack":
+		elif result.winner!=-1 or pending_order.get("kind") in ["attack","shell"]:
+			return false
+	elif hit.get("kind")=="shell":
+		if not _valid_shell(result,hit):
 			return false
 	elif not _valid_hit(result,hit):
 		return false
+	if not _valid_manifest(result,hit) or not _project_recovery(result,hit,work):
+		return false
 	for id in range(_health.size()):
 		var item: Dictionary = result.units[id]
-		var hp: int = hit.remaining if hit.get("id")==id else _health[id]
+		var hp: int = _after_hit(hit,id,_health[id])
+		if revision>=0 and units[id].has("aboard") and _killed(hit,units[id].aboard):
+			hp = 0
 		if hp==0:
 			if item.get("hp")!=0 or item.has("pos"):
 				return false
 			continue
-		if not item.has("pos"):
+		if not item.has("pos") and not item.has("aboard"):
 			if item.has("hp"):
 				return false
 			continue
-		if not item.get("hp") is int or item.hp!=hp:
+		var sighting := result.has("paused") and _side(id)!=seat and revision>=0 and not units[id].has("pos")
+		if not item.get("hp") is int or item.hp<=0 or item.hp>config.roster[reserves.types[id]].hp:
+			return false
+		if work.payments.has(id):
+			hp = work.payments[id].remaining
+		if not sighting and item.hp!=hp and not _visible_recovery(result,id,hp):
 			return false
 		var ready: int = units[id].get("primary_ready",0) if revision>=0 else 0
 		if not hit.is_empty() and team==seat and id==pending_order.id \
-				and (pending_order.get("ammo","")!="" or pending_order.get("missile",false)):
+				and (pending_order.get("kind")=="shell" or pending_order.get("ammo","") in ["AP","HE"] or pending_order.get("missile",false)):
 			ready = Gun.next_primary_turn(self,units[id].code)
 		if ready==0:
 			if item.has("primary_ready"):
@@ -160,12 +370,28 @@ func _valid_combat(result: Dictionary,hit: Dictionary) -> bool:
 			return false
 	return true
 
+## A non-combat finish follows the last validated snapshot on the same
+## stream. Never replace the battlefield with host-only information.
+func conclude(reason: End,decks: Array) -> bool:
+	if winner>=0 or revision<0 or terrain.income.is_empty() or not Deck.valid_pair(config.roster,decks) \
+			or decks[seat]!=reserves.decks[seat] or not _fits_deck({"units":units,"events":[],"decks":decks},true):
+		return false
+	if reason==End.EXHAUSTED and Host.Battle.can_still_fight(self):
+		return false
+	reserves.decks[1-seat] = decks[1-seat].duplicate()
+	winner = 1-team if reason==End.TIME else Deck.DRAW
+	end_reason = reason
+	revision += 1
+	impact.clear()
+	pending_order.clear()
+	return true
+
 func _accept_combat(result: Dictionary,hit: Dictionary) -> void:
 	opening = null
 	if result.has("decks"):
 		reserves.decks[1-seat] = result.decks[1-seat].duplicate()
 	for id in result.units.size():
-		if result.units[id].has("pos") or result.units[id].has("last"):
+		if result.units[id].has("pos") or result.units[id].has("last") or result.units[id].has("aboard"):
 			_identified[id] = true
 	for event: Dictionary in result.events:
 		if event.kind=="spotted":
@@ -175,8 +401,11 @@ func _accept_combat(result: Dictionary,hit: Dictionary) -> void:
 			observed[config.roster[reserves.types[id]].code] = true
 	winner = result.winner
 	impact = hit.duplicate()
-	if not hit.is_empty():
-		_health[hit.id] = hit.remaining
+	for id in result.units.size():
+		if result.units[id].has("hp"):
+			_health[id] = result.units[id].hp
+	for victim: Dictionary in hit.get("hits",[]):
+		_health[victim.id] = victim.remaining
 	pending_order.clear()
 
 func _valid_piece(item: Variant, snapshot: bool) -> bool:
@@ -191,6 +420,8 @@ func _valid_piece(item: Variant, snapshot: bool) -> bool:
 		return false
 	if snapshot and not item.has("hp"):
 		return item.size()==3
+	if snapshot and item.has("aboard"):
+		return item.size()==5+int(item.has("primary_ready")) and item.get("hp") is int and item.hp>0
 	if snapshot and item.get("hp")==0:
 		return item.size()==4 and item.hp is int
 	if not item.get("pos") is Vector2i or not _allowed_position(id,item.pos):
@@ -221,12 +452,65 @@ func _valid_event(event: Variant, view: Dictionary) -> bool:
 			return false
 	return true
 
+## A transport event always names the infantry slot. Its previous carrier
+## and the resulting position determine the only possible transition.
+func _transport_matches(result: Dictionary,event: Dictionary) -> bool:
+	if revision<0 or not event.get("id") is int or not event.get("pos") is Vector2i:
+		return false
+	var rider: int = event.id
+	if rider<0 or rider>=units.size() or _side(rider)!=team:
+		return false
+	var actor: int = rider if event.kind=="board" else units[rider].get("aboard",-1)
+	if actor<0 or not units[actor].has("pos") or (team==seat and (pending_order.get("kind")!=event.kind \
+			or pending_order.get("id")!=actor or pending_order.get("dest")!=event.pos)):
+		return false
+	# Full visibility hides the opponent's MP. Validate their terrain and
+	# occupancy against the profile's upper bound. Only the host spends MP.
+	var board := Host.MatchState.new(config,false)
+	board.team = team
+	board.active = active
+	board.units = units.duplicate(true)
+	board.occupied = occupied
+	if team!=seat:
+		board.units[actor].left = int(board.units[actor].mp)
+	var info := board.transport_preview(event.kind,actor,event.pos)
+	if info.error!="" or info.rider!=rider:
+		return false
+	if event.kind=="exit":
+		if result.active!=rider or result.turn!=turn or result.team!=team:
+			return false
+	elif result.active!=-1 or result.turn!=turn+1 or result.team!=1-team:
+		return false
+	var item: Dictionary = result.units[rider]
+	if event.kind=="board":
+		return item.get("aboard")==info.carrier
+	return item.get("pos")==event.pos and item.facing==info.facing and (team!=seat or item.left==info.left)
+
+func _full_transport(result: Dictionary,event: Dictionary) -> bool:
+	if result.events.size()!=1 or event.size()!=7 or event.get("turn")!=turn or event.get("team")!=team \
+			or event.get("revision")!=result.revision or event.get("rules")!=result.rules or not _transport_matches(result,event):
+		return false
+	for id in units.size():
+		if id==event.id:
+			continue
+		var old := units[id]
+		var item: Dictionary = result.units[id]
+		if old.get("pos")!=item.get("pos") or old.get("facing")!=item.get("facing"):
+			return false
+		if _side(id)==seat and item.has("pos") and item.left!=(int(old.mp) if result.team!=team and result.team==seat else old.left):
+			return false
+	return true
+
 ## A revision describes one action. Its final changes must agree with the
 ## filtered board, including private balances only where this seat sees them.
 func _consistent_result(view: Dictionary) -> bool:
 	if view.revision == 0:
 		return view.turn == 1 and view.team == first_side and view.active == -1
 	var kind: String = view.events[0].kind
+	if kind in TRANSPORT:
+		return _full_transport(view,view.events[0])
+	if pending_order.get("kind") in TRANSPORT:
+		return false
 	var passed := kind == "turn_started"
 	if view.turn != turn+int(passed) or view.team != (1-team if passed else team):
 		return false
@@ -283,7 +567,14 @@ func _valid_opening(result: Dictionary,fog: bool) -> bool:
 	for id in result.units.size():
 		var item: Dictionary = result.units[id]
 		var own := _side(id)==seat
-		if own and item.has("pos")!=opening.formation.has(id):
+		if item.has("aboard"):
+			if own:
+				if opening.formation.get(id,{}).get("aboard")!=item.aboard:
+					return false
+			else:
+				enemy_budget -= int(config.roster[reserves.types[id]].price)
+			continue
+		if own and (item.has("pos")!=opening.formation.has(id) or opening.formation.get(id,{}).has("aboard")):
 			return false
 		if not item.has("pos"):
 			if item.has("hp") or item.has("last"):
@@ -319,6 +610,13 @@ func _valid_arrivals(result: Dictionary) -> bool:
 		return false
 	if revision<0 and opening:
 		return _valid_opening(result,fog)
+	var cargo := -1
+	if buying:
+		for id in result.units.size():
+			if result.units[id].get("aboard")==result.active:
+				cargo = reserves.types[id]
+		if team==seat and pending_order.get("cargo",-1)!=cargo:
+			return false
 	for id in result.units.size():
 		var own := _side(id)==seat
 		if fog and not own:
@@ -336,6 +634,11 @@ func _valid_arrivals(result: Dictionary) -> bool:
 				return false
 			continue
 		var before: bool = units[id].has("pos") or units[id].has("hp")
+		if buying and item.get("aboard")==result.active:
+			var free := reserves.available(units,team,cargo) if own else reserves.unused(units,team,cargo)
+			if before or free.is_empty() or free[0]!=id:
+				return false
+			continue
 		if not buying or id!=result.active:
 			if before!=present:
 				return false
@@ -350,7 +653,7 @@ func _valid_arrivals(result: Dictionary) -> bool:
 		if economy.control[terrain.income.keys().find(terrain.homes[spawn])]!=team:
 			return false
 		if own and (pending_order.get("index")!=index or pending_order.get("spawn")!=spawn \
-				or item.left!=config.roster[index].mp or purchase_error(index,spawn)!=""):
+				or item.left!=config.roster[index].mp or purchase_error(index,spawn,cargo)!=""):
 			return false
 	return true
 
@@ -374,7 +677,7 @@ func _command_phase(result: Dictionary,id: int,zone: String,fog: bool,previous: 
 			return Territory.Phase.WAITING if previous==Territory.Phase.MOVED else Territory.Phase.STATIONED
 	return previous
 
-func _valid_economy(result: Dictionary,fog: bool) -> bool:
+func _valid_economy(result: Dictionary,fog: bool,work: Recovery) -> bool:
 	if terrain.income.is_empty():
 		return not result.has("economy")
 	if not result.get("economy") is Dictionary:
@@ -435,12 +738,14 @@ func _valid_economy(result: Dictionary,fog: bool) -> bool:
 			expected += Territory.income(terrain,data.control,seat)
 		elif pending_order.get("kind")=="purchase":
 			expected -= int(config.roster[pending_order.index].price)
-	return data.credits==expected
+			if pending_order.has("cargo"):
+				expected -= int(config.roster[pending_order.cargo].price)
+	return data.credits==expected-work.spent
 
 ## Require revision zero first, then one complete result per reliable packet.
 ## Validate into temporary collections before replacing the current board.
 func apply_snapshot(view: Dictionary, expected_request: int) -> bool:
-	if view.size()!=9+int(view.has("economy"))+int(view.has("decks")) or not view.get("units") is Array or not view.get("events") is Array:
+	if view.size()!=9+int(view.has("timing"))+int(view.has("economy"))+int(view.has("decks")) or not view.get("units") is Array or not view.get("events") is Array:
 		return false
 	for key: String in ["revision","rules","turn","team","active","last_request"]:
 		if not view.get(key) is int:
@@ -457,30 +762,40 @@ func apply_snapshot(view: Dictionary, expected_request: int) -> bool:
 	for item: Variant in view.units:
 		if not _valid_piece(item,true) or item.id != pieces.size():
 			return false
-		if not item.has("pos"):
+		if not item.has("pos") and not item.has("aboard"):
 			pieces.append(item.duplicate())
 			continue
-		if positions.has(item.pos):
+		if item.has("pos") and positions.has(item.pos):
 			return false
 		var piece: Dictionary = config.roster[reserves.types[item.id]].duplicate(true)
 		piece.merge(item,true)
 		pieces.append(piece)
-		positions[item.pos] = item.id
+		if item.has("pos"):
+			positions[item.pos] = item.id
 	if view.active >= pieces.size() or (view.active >= 0 and (pieces[view.active].team != view.team or not pieces[view.active].has("pos"))):
 		return false
 	var hit := {}
 	for event: Variant in view.events:
-		if event is Dictionary and event.get("kind")=="hit":
+		if event is Dictionary and event.get("kind")=="shell":
+			if view.events.size()!=1:
+				return false
+			hit = event
+		elif event is Dictionary and event.get("kind")=="hit":
 			if view.events.size()!=1 or event.size()!=9 or event.get("revision")!=view.revision \
 					or event.get("team")!=team or event.get("rules")!=view.rules:
 				return false
 			hit = event
+		elif event is Dictionary and event.get("kind") in TRANSPORT:
+			if view.events.size()!=1:
+				return false
 		elif not _valid_event(event,view):
 			return false
-	if not _valid_combat(view,hit) or not (_consistent_result(view) if hit.is_empty() else _hit_balances(view)):
+	var work := Recovery.new()
+	if not _valid_combat(view,hit,work) or not (_consistent_result(view) if hit.is_empty() else _hit_balances(view)):
 		return false
-	if not _valid_economy(view,false):
+	if not _valid_economy(view,false,work):
 		return false
+	recovery = work
 	_accept_combat(view,hit)
 	economy = view.get("economy",{}).duplicate(true)
 	units = pieces
@@ -490,5 +805,8 @@ func apply_snapshot(view: Dictionary, expected_request: int) -> bool:
 	turn = view.turn
 	active = view.active
 	last_request = expected_request
-	events.append_array(view.events.duplicate(true))
+	if hit.get("kind")=="shell":
+		events.append(hit.merged({"team":1-team if winner<0 else team}))
+	else:
+		events.append_array(view.events.duplicate(true))
 	return true

@@ -15,6 +15,9 @@ var _economies: Array[Dictionary] = [{},{}]
 # on first sight, independently of purchase order. Friendly IDs never change.
 var _aliases: Dictionary[int,int] = {}
 var _sources: Dictionary[int,int] = {}
+# A stale contact struck by a blind shell stays stale. Only witnessed
+# destruction may turn an enemy alias into a confirmed casualty.
+var _confirmed: Dictionary[int,bool] = {}
 var _observed_action := false
 var _paused := false
 var _fired_by := -1
@@ -61,18 +64,13 @@ func _detects(observer: Dictionary,target: Dictionary,id: int) -> bool:
 	if distance <= 1:
 		return true
 	var tuning: Dictionary = _state.config.detection
-	var cell := _state.terrain.cells[target.pos]
-	var concealment := 0
-	if cell.ground == "forest":
-		concealment = int(tuning.dense if cell.dense else tuning.light)
-		if cell.road:
-			concealment = maxi(0,concealment-int(tuning.road_reduction))
+	var concealment := _state.terrain.concealment(target.pos,tuning)
 	var limit := int(tuning.base)+int(observer.optics)-int(target.stealth)-concealment
 	if id==_fired_by:
 		limit += _signature
 	if distance > limit:
 		return false
-	var ray := _state.terrain.sightline(observer.pos,target.pos,int(observer.vision))
+	var ray := _state.terrain.sightline(observer.pos,target.pos,int(observer.vision),not observer.vehicle,not target.vehicle)
 	return ray.visible() and ray.cost <= limit
 
 ## Iterate pieces, not occupancy. A moving observer can share a friendly hex
@@ -82,6 +80,20 @@ func _observe(pieces: Array[Dictionary],contacts: Array[Dictionary],updates: Arr
 	for i in pieces.size():
 		if pieces[i].has("pos"):
 			order.append(i)
+	# A passenger is absent from both occupancy and observation. Retain
+	# only a stale sighting until the observer clears its original hex.
+	for seat in 2:
+		for id: int in contacts[seat].keys():
+			if pieces[id].has("pos"):
+				continue
+			var old: Dictionary = contacts[seat][id]
+			if old.live and not updates.is_empty():
+				updates[seat].append({"kind":"lost","id":id,"pos":old.pos})
+			old.live = false
+			for observer in pieces:
+				if observer.team==seat and observer.has("pos") and Rules.distance(observer.pos,old.pos)<=1:
+					contacts[seat].erase(id)
+					break
 	# Simultaneous contacts appear in map order, independent of hidden IDs.
 	if _state.territory:
 		order.sort_custom(func(a: int,b: int) -> bool: return pieces[a].pos < pieces[b].pos)
@@ -123,11 +135,31 @@ static func public_settings(source: Dictionary = {}) -> Dictionary:
 		spec.erase("offset")
 	return settings
 
+## The hidden marker is already part of that seat's filtered turn log.
+func quiet_for(seat: int) -> bool:
+	return _updates[seat].any(func(event: Dictionary) -> bool: return event.kind=="hidden")
+
+func damage_possible() -> bool:
+	return (_state as Battle).damage_possible()
+
+func conclude(reason: Rules.End) -> void:
+	var battle := _state as Battle
+	if not battle or battle.winner>=0:
+		return
+	battle.conclude(reason)
+	for seat in 2:
+		_updates[seat] = []
+		_revisions[seat] += 1
+
 func view() -> View:
 	var board := View.new(public_settings(_state.config),false)
 	board.seat = _state.team
+	board.end_reason = _state.end_reason
 	board.reserves.decks[board.seat] = _state.reserves.decks[board.seat].duplicate()
 	board.load_contacts(snapshot(board.seat))
+	for id: int in _state.recovery.jobs:
+		if _state.units[id].team==board.seat:
+			board.recovery.jobs[id] = _state.recovery.jobs[id].duplicate()
 	for alias: int in _sources:
 		if _state.reserves.sides[alias]!=board.seat:
 			board.observed[_state.units[alias].code] = true
@@ -150,10 +182,20 @@ func snapshot(seat: int) -> Dictionary:
 		var source := _state.units[id]
 		var report: Dictionary = reports.get(id,{})
 		var piece := {}
-		if not source.has("pos"):
-			# Direct fire requires a live contact, so both seats witnessed this loss.
-			if source.has("hp"):
+		if source.has("aboard") or source.has("lost_aboard"):
+			if own:
+				piece.hp = int(source.hp)
+				if source.has("aboard"):
+					piece.aboard = source.aboard
+					if source.has("primary_ready"):
+						piece.primary_ready = source.primary_ready
+			elif not report.is_empty():
+				piece = {"last":report.pos,"age":_state.turn-report.turn}
+		elif not source.has("pos"):
+			if source.has("hp") and (own or _confirmed.has(id)):
 				piece.hp = 0
+			elif not report.is_empty():
+				piece = {"last":report.pos,"age":_state.turn-report.turn}
 		elif source.team == seat:
 			piece = {"pos":source.pos,"facing":source.facing,"left":source.left}
 			if battle and source.has("primary_ready"):
@@ -198,12 +240,53 @@ func _observe_attack(battle: Battle,updates: Array[Array]) -> void:
 	_fired_by = shot.changes[0].id
 	_signature = shot.signature
 	if shot.remaining==0:
+		_confirmed[victim.id] = true
 		_contacts[shot.team].erase(victim.id)
 	# Report the observed impact only. The normal sight check below is the
 	# sole source of enemy poses, even if the victim is destroyed.
 	for batch in updates:
 		batch.append(Battle.impact_report(shot))
 	_observe(battle.units,_contacts,updates)
+	if battle.winner<0:
+		for batch in updates:
+			batch.append({"kind":"turn"})
+	_observed_action = false
+
+## Resolve reports from the pre-shot contacts. Do not disclose a hit
+## merely because a different victim was spotted in the same blast.
+func _observe_shell(battle: Battle,updates: Array[Array],observed: Dictionary) -> void:
+	var shot := battle.last_attack
+	_fired_by = shot.changes[0].id
+	_signature = shot.signature
+	for seat in 2:
+		var report := {"kind":"shell","turn":shot.turn,"pos":shot.pos,"hits":[],"trail":[]}
+		for victim: Dictionary in shot.hits:
+			var own: bool = battle.units[victim.id].team==seat
+			if not own and not _contacts[seat].get(victim.id,{}).get("live",false):
+				continue
+			var disclosed := victim.duplicate()
+			if not own:
+				disclosed.id = _aliases[victim.id]
+				if victim.remaining==0:
+					_confirmed[victim.id] = true
+					_contacts[seat].erase(victim.id)
+			report.hits.append(disclosed)
+		if seat==shot.team:
+			report.trail = shot.trail.duplicate()
+		else:
+			for p: Vector2i in shot.trail:
+				if observed.has(p) and (p!=shot.changes[0].pos or _contacts[seat].get(_fired_by,{}).get("live",false)):
+					report.trail.append(p)
+			if not observed.has(shot.pos):
+				report.pos = Rules.NONE
+		if report.pos!=Rules.NONE or not report.hits.is_empty() or not report.trail.is_empty() or battle.winner>=0:
+			updates[seat].append(report)
+	_observe(battle.units,_contacts,updates)
+	var other := 1-int(shot.team)
+	if _contacts[other].get(_fired_by,{}).get("live",false) and (updates[other].is_empty() or updates[other][0].kind!="shell"):
+		updates[other].push_front({"kind":"shell","pos":Rules.NONE,"turn":shot.turn,"hits":[],"trail":[]})
+	if updates[other].is_empty() and not _observed_action:
+		updates[other].append({"kind":"hidden"})
 	if battle.winner<0:
 		for batch in updates:
 			batch.append({"kind":"turn"})
@@ -263,6 +346,14 @@ func submit(command: Dictionary) -> String:
 		paused = steps < command.path.size()
 		if paused:
 			accepted.path = command.path.slice(0,steps)
+	# Observe flight while all pre-impact observers are still alive.
+	var observed := {}
+	if command.kind=="shell" and battle and command.get("dest") is Vector2i and battle.cells.has(command.dest) \
+			and battle.units[command.id].code=="SPG":
+		for p in Battle.Shell.path(battle,battle.units[command.id].pos,command.dest):
+			if Battle.Shell.observed(battle,1-seat,p):
+				observed[p] = true
+	var first_event := _state.events.size()
 	error = _state.submit(accepted)
 	if error != "":
 		return error
@@ -271,7 +362,25 @@ func submit(command: Dictionary) -> String:
 		_contacts = contacts
 	elif command.kind == "attack":
 		_observe_attack(battle,updates)
-	elif command.kind == "end":
+	elif command.kind=="shell":
+		_observe_shell(battle,updates,observed)
+	elif command.kind=="exit":
+		# The passenger is now the only active unit. An enemy sees just a
+		# normal sighting, or no revision at all if the squad is hidden.
+		updates[seat].append({"kind":"exit","id":_state.active,"pos":command.dest})
+		_observe(_state.units,_contacts,updates)
+	elif command.kind in Rules.TRANSPORT:
+		var action := _state.events[first_event]
+		updates[seat].append({"kind":action.kind,"id":action.id,"pos":action.pos})
+		_fired_by = -1
+		_signature = 0
+		_observe(_state.units,_contacts,updates)
+		if not _observed_action and updates[other].is_empty():
+			updates[other].append({"kind":"hidden"})
+		for batch in updates:
+			batch.append({"kind":"turn"})
+		_observed_action = false
+	elif command.kind in ["end","recover"]:
 		_fired_by = -1
 		_signature = 0
 		_observe(_state.units,_contacts,updates)
@@ -295,7 +404,7 @@ func submit(command: Dictionary) -> String:
 		if _contacts[other].get(command.id,{}).get("live",false):
 			# Publishing the opponent's contact ID must leave the owner's ID intact.
 			updates[other].append(event.duplicate())
-	if command.kind not in ["end","attack"] and not updates[other].is_empty():
+	if _state.team==seat and command.kind not in ["attack","shell"] and not updates[other].is_empty():
 		_observed_action = true
 	_paused = paused
 	for player in range(2):

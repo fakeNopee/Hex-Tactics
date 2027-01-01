@@ -6,15 +6,18 @@ const NONE := Vector2i(-9999,-9999)
 const Terrain := preload("res://simulation/terrain.gd")
 const Reserves := preload("res://simulation/reserves.gd")
 const Deck := Reserves.Deck
+const Recovery := preload("res://simulation/recovery.gd")
 const Territory := preload("res://simulation/territory.gd")
 const BASE_DATA := "res://data/drill.json"
 const CROSSINGS_DATA := "res://data/three_crossings.json"
 const BLOCKED := -1
+const TRANSPORT := ["board","unload","exit"]
 var config: Dictionary
 var terrain: Terrain
 var reserves: Reserves
 var territory: Territory
 var economy: Dictionary = {}
+var recovery := Recovery.new()
 var cells: Dictionary:
 	get: return terrain.cells
 var units: Array[Dictionary] = []
@@ -25,6 +28,10 @@ var team := 0
 var active := -1
 var turn := 1
 var revision := 0
+# A non-combat finish changes no pieces, orders, turns or payments.
+enum End { NONE, TIME, AGREEMENT, EXHAUSTED }
+const END_TEXT := ["","Time expired","Draw by agreement","Neither side can deal damage"]
+var end_reason := End.NONE
 var width: int
 var height: int
 var occupied: Dictionary = {}
@@ -32,9 +39,15 @@ var occupied: Dictionary = {}
 ## Keep the small Ridge Pass scenario as the default simulation fixture.
 ## The playable scene selects its map once, before creating any boards.
 static func fixture(crossings: bool = false) -> Dictionary:
-	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(BASE_DATA))
+	var raw: Variant = JSON.parse_string(FileAccess.get_file_as_string(BASE_DATA))
+	if not raw is Dictionary or not raw.get("roster") is Array or not raw.get("terrain") is Dictionary:
+		return {}
+	var data: Dictionary = raw
 	if crossings:
-		var layout: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(CROSSINGS_DATA))
+		var layout_data: Variant = JSON.parse_string(FileAccess.get_file_as_string(CROSSINGS_DATA))
+		if not layout_data is Dictionary or not data.get("reinforcements") is Array:
+			return {}
+		var layout: Dictionary = layout_data
 		data.columns = layout.size
 		data.rows = layout.size
 		data.roster.append_array(data.reinforcements)
@@ -84,7 +97,8 @@ func _init(settings: Dictionary = {}, deploy: bool = true, picks: Array = [],arm
 			unit.merge(spec)
 			unit.merge(armies[side][id])
 			unit.left = int(spec.mp)
-			occupied[unit.pos] = id
+			if unit.has("pos"):
+				occupied[unit.pos] = id
 		units.append(unit)
 	if not terrain.income.is_empty():
 		territory = Territory.new(terrain,units,first)
@@ -99,6 +113,16 @@ func label(p: Vector2i) -> String:
 		letters = String.chr(65+(col-1)%26) + letters
 		col = floori((col-1)/26.0)
 	return letters + str(p.y+floori(height/2.0)+1)
+
+## An embarked squad keeps its original slot, HP and absolute reload turn.
+## Only it references the carrier. There is no second ground occupant.
+func passenger(carrier: int) -> int:
+	if carrier<0 or carrier>=units.size() or units[carrier].code!="IFV":
+		return -1
+	for id in units.size():
+		if units[id].get("aboard")==carrier:
+			return id
+	return -1
 
 func can_act(id: int) -> bool:
 	return id >= 0 and id < units.size() and units[id].team == team and units[id].has("pos") and (active == -1 or active == id)
@@ -275,9 +299,85 @@ func _record(kind: String, ids: Array[int]) -> void:
 	events.append({"revision":revision+1, "rules":rules_revision(), "kind":kind,
 		"turn":turn, "team":team, "changes":changes})
 
+## Ground movement and vehicle loading use the same terrain edges. Check
+## only the current planning board. Every adjacent occupant is detected.
+func transport_preview(kind: String,id: int,dest: Vector2i) -> Dictionary:
+	var result := {"error":"Transport unavailable","rider":-1,"carrier":-1,"cost":0,"left":0,"facing":0}
+	if kind not in TRANSPORT or not can_act(id) or not cells.has(dest):
+		return result
+	# A passenger can lead only while the activation is still unclaimed.
+	# A fresh purchase, even with full MP, already activates its carrier.
+	if kind=="exit" and active!=-1:
+		return result
+	var origin: Vector2i = units[id].pos
+	var direction := DIR.find(dest-origin)
+	if direction<0:
+		return result
+	var boarding := kind=="board"
+	var carrier: int = occupied.get(dest,-1) if boarding else id
+	if carrier<0 or units[carrier].code!="IFV" or units[carrier].team!=team:
+		return result
+	var rider := id if boarding else passenger(carrier)
+	if rider<0 or units[rider].vehicle or (boarding and passenger(carrier)>=0):
+		return result
+	var step := cost(rider,origin,dest,false)
+	if step==BLOCKED or (not boarding and occupied.has(dest)):
+		result.error = "No legal exit" if not boarding else "Transport unavailable"
+		return result
+	if kind=="exit":
+		result.left = int(units[rider].mp)-step
+	if (boarding and step>units[id].left) or result.left<0:
+		result.error = "Not enough MP"
+		return result
+	result.error = ""
+	result.cost = step if kind!="unload" else 0
+	result.rider = rider
+	result.carrier = carrier
+	result.facing = direction
+	return result
+
+func _transport(kind: String,id: int,dest: Vector2i) -> String:
+	var info := transport_preview(kind,id,dest)
+	if info.error!="":
+		return info.error
+	var squad := units[info.rider]
+	if kind=="board":
+		occupied.erase(squad.pos)
+		squad.erase("pos")
+		squad.erase("left")
+		squad.erase("facing")
+		squad.aboard = info.carrier
+	else:
+		squad.erase("aboard")
+		squad.merge({"pos":dest,"left":info.left,"facing":info.facing},true)
+		occupied[dest] = info.rider
+	events.append({"revision":revision+1,"rules":rules_revision(),"kind":kind,
+		"turn":turn,"team":team,"id":info.rider,"pos":dest})
+	if kind=="exit":
+		active = info.rider
+	else:
+		_advance_turn()
+	return ""
+
+func recovery_error(id: int) -> String:
+	if economy.is_empty() or active!=-1 or not can_act(id):
+		return "Recovery unavailable"
+	if recovery.jobs.has(id):
+		return "Already recovering"
+	var u := units[id]
+	if u.hp>=config.roster[reserves.types[id]].hp:
+		return "Full health"
+	if not Recovery.controlled(terrain,economy.control,u.pos,team):
+		return "Spawn not controlled"
+	return ""
+
+func recovery_quote(id: int) -> Dictionary:
+	return Recovery.quote(config.roster[reserves.types[id]],terrain.preset.recovery,units[id].hp,
+		recovery.jobs.get(id,{}).get("restored",0))
+
 ## Use the same eligibility check on a planning board and at commit. A
 ## concealed occupant is only consulted on the authority, after public checks.
-func purchase_error(index: int,spawn: int) -> String:
+func purchase_error(index: int,spawn: int,cargo: int = -1) -> String:
 	if economy.is_empty() or active!=-1 or index<0 or index>=config.roster.size() or spawn not in [0,1]:
 		return "Purchase unavailable"
 	var zone := terrain.income.keys().find(terrain.homes[spawn])
@@ -286,14 +386,21 @@ func purchase_error(index: int,spawn: int) -> String:
 	if reserves.available(units,team,index).is_empty():
 		return "Out of stock"
 	var spec: Dictionary = config.roster[index]
-	if economy.credits<int(spec.price):
+	var total := int(spec.price)
+	if cargo!=-1:
+		if cargo<0 or cargo>=config.roster.size() or spec.code!="IFV" or config.roster[cargo].vehicle:
+			return "Invalid passenger"
+		if reserves.available(units,team,cargo).is_empty():
+			return "Out of stock"
+		total += int(config.roster[cargo].price)
+	if economy.credits<total:
 		return "Insufficient credits"
 	var p := terrain.spawns[spawn]
 	if occupied.has(p) or terrain.entry_error(p,spec.mobility)!="":
 		return "Spawn unavailable"
 	return ""
 
-func _purchase(index: int,spawn: int) -> void:
+func _purchase(index: int,spawn: int,cargo: int) -> void:
 	var id := reserves.available(units,team,index)[0]
 	var unit: Dictionary = config.roster[index].duplicate(true)
 	var p := terrain.spawns[spawn]
@@ -302,6 +409,12 @@ func _purchase(index: int,spawn: int) -> void:
 	occupied[p] = id
 	territory.credits[team] -= int(unit.price)
 	territory.relocated(id,turn)
+	if cargo>=0:
+		var rider := reserves.available(units,team,cargo)[0]
+		var squad: Dictionary = config.roster[cargo].duplicate(true)
+		squad.merge({"team":team,"aboard":id})
+		units[rider] = squad
+		territory.credits[team] -= int(squad.price)
 	active = id
 	_record("purchased",[id])
 
@@ -312,15 +425,27 @@ func order_error(command: Dictionary) -> String:
 	if command.revision != revision or command.team != team:
 		return "Stale order"
 	if command.kind=="purchase":
-		if command.size()!=5+int(command.has("rules")) or not command.get("index") is int or not command.get("spawn") is int \
+		if command.has("cargo") and (not command.cargo is int or command.cargo<0):
+			return "Invalid passenger"
+		if command.size()!=5+int(command.has("rules"))+int(command.has("cargo")) \
+				or not command.get("index") is int or not command.get("spawn") is int \
 				or command.get("rules",rules_revision())!=rules_revision():
 			return "Invalid order"
-		return purchase_error(command.index,command.spawn)
+		return purchase_error(command.index,command.spawn,command.get("cargo",-1))
 	if not command.get("id",-1) is int:
 		return "Invalid unit"
 	var id: int = command.get("id",-1)
 	if command.kind != "end" and not can_act(id):
 		return "Unit unavailable"
+	if command.kind=="recover":
+		if command.size()!=4+int(command.has("rules")) or not command.get("rules",rules_revision()) is int \
+				or command.get("rules",rules_revision())!=rules_revision():
+			return "Invalid order"
+		return recovery_error(id)
+	if command.kind in TRANSPORT:
+		if not command.get("dest") is Vector2i or command.size()!=5+int(command.has("rules")) \
+				or command.get("rules",rules_revision())!=rules_revision():
+			return "Invalid order"
 	if command.kind == "move":
 		if not command.get("path") is Array or not command.get("reverse") is bool:
 			return "Invalid route"
@@ -336,8 +461,15 @@ func submit(command: Dictionary) -> String:
 		return error
 	var id: int = command.get("id",-1)
 	match command.kind:
+		"board","unload","exit":
+			error = _transport(command.kind,id,command.dest)
+			if error!="":
+				return error
 		"purchase":
-			_purchase(command.index,command.spawn)
+			_purchase(command.index,command.spawn,command.get("cargo",-1))
+		"recover":
+			recovery.start(id,turn,units[id].hp)
+			_advance_turn()
 		"end":
 			_advance_turn()
 		"move":
@@ -396,6 +528,14 @@ func submit(command: Dictionary) -> String:
 func _accept(command: Dictionary) -> void:
 	if territory:
 		economy = territory.summary(units,turn,team)
+		var payer: int = command.team if team!=command.team else -1
+		recovery.interrupt(command)
+		recovery.resolve(terrain,reserves,config.roster,units,economy.control,payer,turn-1,
+			territory.credits[payer] if payer>=0 else 0)
+		if payer>=0:
+			territory.credits[payer] -= recovery.spent
+			for id: int in recovery.payments:
+				units[id].hp = recovery.payments[id].remaining
 	var accepted := command.duplicate(true)
 	accepted.rules = rules_revision()
 	orders.append(accepted)

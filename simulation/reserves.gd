@@ -18,8 +18,8 @@ func _init(roster: Array) -> void:
 				var spec: Dictionary = roster[index]
 				var deployed := int(not spec.get("reserve_only",false))
 				var copies := int(spec.get("copies",1))
-				if spec.code=="CMD" and spec.has("copies"):
-					copies *= Deck.LIMIT
+				if spec.has("copies"):
+					copies *= Deck.LIMIT if spec.code=="CMD" else Deck.LIMIT-1
 				var count := deployed if initial else copies-deployed
 				if initial:
 					opening += count

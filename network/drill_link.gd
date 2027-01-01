@@ -3,13 +3,16 @@ extends RefCounted
 ## One admitted guest. Only the opt-in online route can contact a relay.
 const Route := preload("res://network/drill_route.gd")
 const Invite := preload("res://network/drill_invite.gd")
-const Rules := preload("res://simulation/match.gd")
+const Balance := preload("res://simulation/balance.gd")
 const ADDRESS := "127.0.0.1"
 const LOCAL_PORT := 38471
 const DTLS_PORT := 38472
 const TIMEOUT_MS := 10000
 const INVITE_MS := 120000
-const MAX_BYTES := preload("res://network/drill_codec.gd").MAX_BYTES
+const Codec := preload("res://network/drill_codec.gd")
+const FogCodec := preload("res://network/fog_codec.gd")
+const MAX_BYTES := Codec.MAX_BYTES
+const PART := 28
 const MAX_ATTEMPTS := 8
 const MAX_CANDIDATES := 3
 const PER_POLL := 32
@@ -31,9 +34,15 @@ var _net: ENetConnection
 var _remote: ENetPacketPeer
 var _candidates: Dictionary[ENetPacketPeer, int] = {}
 var _hello := PackedByteArray()
+var _partial := PackedByteArray()
+var _total := 0
 var _deadline := 0
 var _attempts := 0
+# Scoped to this admitted connection. Only a committed rematch advances it.
+var match_number := 1
 var crossings := false
+var balance: Balance
+var proposal := PackedInt32Array()
 
 ## The first application packet is fixed bytes, never a decoded Variant.
 ## The protocol, mode, build, rules and fixture must agree before admission.
@@ -63,15 +72,18 @@ func start(hosting: bool, code: String, secure: bool, port: int, protocol: int, 
 	elif code.is_empty() or code.length() > 64:
 		_fail("Invalid local code")
 		return
-	var fixture := FileAccess.get_sha256(Rules.BASE_DATA)
-	var layout := FileAccess.get_sha256(Rules.CROSSINGS_DATA) if crossings else "ridge"
-	if fixture.is_empty() or layout.is_empty():
-		_fail("Missing drill data")
+	if not balance or balance.fingerprint.is_empty():
+		_fail("Invalid local balance settings")
 		return
-	fixture += "/"+layout
+	var fixture := balance.fingerprint
 	var build: String = ProjectSettings.get_setting("application/config/version")
 	_hello = hello(protocol,secure,build,rules,fixture,ticket.secret if secure else code.to_utf8_buffer(),
 		route.endpoint if online else "")
+	if not hosting:
+		_hello.append_array(balance.values.to_byte_array())
+		if _hello.size()>MAX_BYTES:
+			_fail("Balance settings too large")
+			return
 	var net := ENetConnection.new()
 	var bind_port := port if hosting and not online else 0
 	var peers := MAX_CANDIDATES if hosting and not online else 1
@@ -115,12 +127,15 @@ func _connect_guest(port: int) -> void:
 	_deadline = Time.get_ticks_msec()+(Route.HANDSHAKE_MS if online else TIMEOUT_MS)
 
 func close() -> void:
+	_partial = PackedByteArray()
+	_total = 0
 	_deadline = 0
 	_expires = 0
 	_resolving = false
 	invitation = ""
 	_hello.clear()
 	_candidates.clear()
+	proposal.clear()
 	if _remote and _remote.is_active():
 		_remote.peer_disconnect_now()
 		if _route:
@@ -137,7 +152,30 @@ func _fail(reason: String) -> void:
 	close()
 	stopped.emit(reason)
 
+## Read existing ENet estimates only. Never return peer identity or an endpoint.
+func estimates() -> Dictionary:
+	if not _remote or not _remote.is_active() or _remote.get_state()!=ENetPacketPeer.STATE_CONNECTED:
+		return {}
+	return {"rtt_ms":_remote.get_statistic(ENetPacketPeer.PEER_ROUND_TRIP_TIME),
+		"loss":_remote.get_statistic(ENetPacketPeer.PEER_PACKET_LOSS)/ENetPacketPeer.PACKET_LOSS_SCALE}
+
+## Keep the invitation outside the match stream. Every later message,
+## including lobby and deployment, carries a four-byte match number.
 func send(data: PackedByteArray,immediate: bool = false) -> bool:
+	if data.size()+4<=MAX_BYTES:
+		return _transmit(Codec._pack([match_number])+data,immediate)
+	# Only an already-filtered result can use the multi-packet envelope.
+	if not _hosting or data.size()>Codec.MAX_RESULT or data.decode_s32(0) not in [Codec.SNAPSHOT,FogCodec.SNAPSHOT]:
+		_fail("Invalid result size")
+		return false
+	for offset in range(0,data.size(),Codec.CHUNK):
+		var header := Codec._pack([match_number,PART,data.size(),offset])
+		var end := mini(data.size(),offset+Codec.CHUNK)
+		if not _transmit(header+data.slice(offset,end),immediate and end==data.size()):
+			return false
+	return true
+
+func _transmit(data: PackedByteArray,immediate: bool = false) -> bool:
 	if _remote and _remote.get_state() == ENetPacketPeer.STATE_CONNECTED and data.size() <= MAX_BYTES:
 		if _remote.send(0,data,ENetPacketPeer.FLAG_RELIABLE) == OK:
 			if immediate:
@@ -173,7 +211,7 @@ func _connected(peer: ENetPacketPeer) -> void:
 			_candidates[peer] = Time.get_ticks_msec()+TIMEOUT_MS
 	elif peer == _remote:
 		# DTLS has validated the invited host before this event can fire.
-		send(_hello)
+		_transmit(_hello)
 		_hello.clear()
 
 func _packet(peer: ENetPacketPeer, channel: int) -> void:
@@ -182,9 +220,16 @@ func _packet(peer: ENetPacketPeer, channel: int) -> void:
 		if not _candidates.has(peer):
 			_dismiss(peer)
 			return
-		if channel != 0 or data.size() != _hello.size() or not Crypto.new().constant_time_compare(_hello,data):
+		var size := _hello.size()
+		if channel!=0 or data.size()>MAX_BYTES or data.size()!=size+4*balance.values.size() \
+				or not Crypto.new().constant_time_compare(_hello,data.slice(0,size)):
 			_reject(peer)
 			return
+		var candidate := data.slice(size).to_int32_array()
+		if not balance.valid(candidate):
+			_reject(peer)
+			return
+		proposal = candidate
 		_remote = peer
 		_candidates.erase(peer)
 		for other: ENetPacketPeer in _candidates.keys():
@@ -213,8 +258,53 @@ func _packet(peer: ENetPacketPeer, channel: int) -> void:
 		if _messages > 24:
 			_fail("Too many messages")
 			return
+	_deliver(data)
+
+func _deliver(data: PackedByteArray) -> void:
+	if data.size()<8 or data.size()>MAX_BYTES:
+		_fail("Invalid packet")
+		return
+	var number := data.decode_u32(0)
+	if number==0 or number>match_number:
+		_fail("Unexpected match number")
+		return
+	if number<match_number:
+		return
+	if data.decode_s32(4)==PART:
+		if not _append_part(data):
+			_fail("Invalid result part")
+		return
+	if _total!=0:
+		_fail("Incomplete result")
+		return
 	_deadline = 0
-	received.emit(data)
+	received.emit(data.slice(4))
+
+## ENet orders every message on one reliable channel. Never expose a
+## partial revision or accept a second message inside the first one.
+func _append_part(data: PackedByteArray) -> bool:
+	if _hosting or data.size()<=16:
+		return false
+	var total := data.decode_s32(8)
+	var offset := data.decode_s32(12)
+	if total<=MAX_BYTES-4 or total>Codec.MAX_RESULT or offset!=_partial.size() \
+			or data.size()!=16+mini(Codec.CHUNK,total-offset):
+		return false
+	if offset==0:
+		if data.decode_s32(16) not in [Codec.SNAPSHOT,FogCodec.SNAPSHOT]:
+			return false
+		_total = total
+		_deadline = Time.get_ticks_msec()+TIMEOUT_MS
+	elif total!=_total:
+		return false
+	_partial.append_array(data.slice(16))
+	if _partial.size()==total:
+		var result := _partial
+		_partial = PackedByteArray()
+		_total = 0
+		_deadline = 0
+		received.emit(result)
+	return true
 
 func poll() -> void:
 	if not _net:

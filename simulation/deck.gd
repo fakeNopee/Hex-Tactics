@@ -6,17 +6,23 @@ const LIMIT := 6
 const DRAW := 2
 
 static func starter(roster: Array) -> Array:
+	# New catalogue entries are available without changing either starter.
+	var cards := catalogue(roster)
+	cards.erase("HAT")
+	cards.erase("IFV")
+	cards.erase("SPG")
+	return cards
+
+static func catalogue(roster: Array) -> Array:
 	return roster.map(func(spec: Dictionary) -> String: return spec.code)
 
 static func error(roster: Array,cards: Array) -> String:
 	if cards.size()>LIMIT:
 		return "Choose at most six cards."
-	var pool := starter(roster)
+	var pool := catalogue(roster)
 	for code: Variant in cards:
 		if not code is String or code not in pool:
 			return "Unit unavailable in this match."
-		if code!="CMD" and cards.count(code)>1:
-			return "Only command cards can repeat."
 	return "" if "CMD" in cards else "Add a command card to play."
 
 static func valid_pair(roster: Array,picks: Array) -> bool:
@@ -36,8 +42,10 @@ static func opening_cost(roster: Array,cards: Array) -> int:
 static func warning(cards: Array) -> String:
 	if unarmed(cards):
 		return "No armed units"
+	if "IFV" in cards and not cards.any(func(c: String) -> bool: return c in ["SCT","HAT","INF","ATGM"]):
+		return "No infantry to transport"
 	if "SCT" not in cards and "REC" not in cards:
 		return "No reconnaissance"
-	if "MBT" not in cards and "ATGM" not in cards and "INF" not in cards:
+	if "MBT" not in cards and "ATGM" not in cards and "INF" not in cards and "HAT" not in cards and "SPG" not in cards:
 		return "No anti-armor weapons"
 	return ""

@@ -19,7 +19,7 @@ func _init(settings: Dictionary,side: int,cards: Array) -> void:
 	setup_error = Deck.error(config.roster,cards)
 	if not setup_error.is_empty():
 		return
-	command = Deck.starter(config.roster).find("CMD")
+	command = Deck.catalogue(config.roster).find("CMD")
 	for p: Vector2i in cells:
 		if cells[p].deployment==team and cells[p].zone==terrain.homes[team] \
 				and terrain.entry_error(p,config.roster[command].mobility)=="":
@@ -63,7 +63,8 @@ func _install(next: Dictionary) -> void:
 			unit.merge(spec)
 			unit.merge(formation[id])
 			unit.left = int(spec.mp)
-			occupied[unit.pos] = id
+			if unit.has("pos"):
+				occupied[unit.pos] = id
 			credits -= int(spec.price)
 		units.append(unit)
 
@@ -72,18 +73,25 @@ func _validate(next: Dictionary) -> String:
 	var home_command := false
 	var commands := 0
 	var used := {}
+	var loaded := {}
 	for id: int in next:
+		var index := reserves.types[id]
+		var spec: Dictionary = config.roster[index]
+		funds -= int(spec.price)
+		if next[id].has("aboard"):
+			var carrier: int = next[id].aboard
+			if spec.vehicle or not next.has(carrier) or units[carrier].code!="IFV" or loaded.has(carrier):
+				return "Invalid passenger"
+			loaded[carrier] = true
+			continue
 		var p: Vector2i = next[id].pos
 		if not cells.has(p) or cells[p].deployment!=team:
 			return "Choose a highlighted deployment hex"
 		if used.has(p):
 			return "Hex already occupied"
 		used[p] = true
-		var index := reserves.types[id]
-		var spec: Dictionary = config.roster[index]
 		if terrain.entry_error(p,spec.mobility)!="":
 			return "Impassable terrain"
-		funds -= int(spec.price)
 		if index==command:
 			commands += 1
 			home_command = home_command or p in _home
@@ -99,6 +107,14 @@ func _validate(next: Dictionary) -> String:
 				return ""
 		return "Keep a home hex for a command"
 	return ""
+
+## Buying or moving infantry onto a friendly IFV loads it. Selecting the
+## passenger again permits free reassignment before the formation locks.
+func _placement(index: int,p: Vector2i,facing: int) -> Dictionary:
+	var carrier: int = occupied.get(p,-1)
+	if carrier>=0 and units[carrier].code=="IFV" and not config.roster[index].vehicle:
+		return {"aboard":carrier}
+	return {"pos":p,"facing":facing}
 
 ## BUY uses a roster index. Other unit edits use an owned slot. Preview
 ## and apply share the same checks, including undo and readiness.
@@ -130,16 +146,18 @@ func edit(kind: int,id: int = -1,p: Vector2i = NONE,commit: bool = true) -> Stri
 		var slots := reserves.available(units,team,id)
 		if slots.is_empty():
 			return "Out of stock"
-		next[slots[0]] = {"pos":p,"facing":team*3}
+		next[slots[0]] = _placement(id,p,team*3)
 	elif not next.has(id):
 		return "Select a deployed unit"
 	elif kind==Edit.MOVE:
-		if p==next[id].pos:
+		var place := _placement(reserves.types[id],p,next[id].get("facing",team*3))
+		if place==next[id]:
 			return "Already here"
-		next[id].pos = p
-	elif kind==Edit.TURN:
+		next[id] = place
+	elif kind==Edit.TURN and next[id].has("pos"):
 		next[id].facing = (next[id].facing+1)%6
 	elif kind==Edit.REFUND:
+		next.erase(passenger(id))
 		next.erase(id)
 	else:
 		return "Invalid deployment order"

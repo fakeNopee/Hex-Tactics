@@ -21,7 +21,7 @@ func _init(map: Terrain,units: Array[Dictionary],first: int) -> void:
 	credits.fill(int(map.preset.budget))
 	for id in units.size():
 		var unit := units[id]
-		if unit.has("pos"):
+		if unit.has("pos") or unit.has("aboard"):
 			credits[unit.team] -= int(unit.price)
 		if unit.code=="CMD":
 			var home: bool = unit.has("pos") and map.cells[unit.pos].zone==map.homes[unit.team]

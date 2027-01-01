@@ -4,7 +4,7 @@ extends RefCounted
 ## No board reference survives construction.
 const Rules := preload("res://simulation/match.gd")
 const SCALE := 10000 # Two percentage factors, exact until the volley is summed.
-enum Weapon { AUTO, AP, HE, MG, RIFLES, LIGHT_AT, MISSILE }
+enum Weapon { AUTO, AP, HE, MG, RIFLES, LIGHT_AT, MISSILE, AC }
 
 class Round:
 	var in_range: bool
@@ -28,6 +28,7 @@ var hp: int
 var remaining: int
 var damage: int # Includes overkill.
 var ap: Round
+var autocannon: Round
 var he: Round
 var mg: Round
 var rifles: Round
@@ -63,8 +64,9 @@ static func damage_cap(config: Dictionary,code: String,victim: Dictionary) -> in
 			return maxi(_base(missile_profile,missile_profile.penetration,weakest),
 				_base(rifle_profile,rifle_profile.penetration,weakest))
 		"REC": return common
-		"INF":
-			var gear: Dictionary = config.squad
+		"IFV": return common+int(config.autocannon.cap if victim.vehicle else config.autocannon.infantry)
+		"INF","HAT":
+			var gear: Dictionary = config.heavy_squad if code=="HAT" else config.squad
 			return common+_base(gear.rifles,gear.rifles.penetration,weakest) \
 				+_base(gear.light_at,gear.light_at.penetration,weakest)
 		"MBT":
@@ -109,17 +111,12 @@ func _init(config: Dictionary,terrain: Rules.Terrain,origin: Vector2i,facing: in
 	if unit.vehicle:
 		sector = armor_sector(bearing,defender_facing)
 		armor = int(unit.armor[sector])
-	var cell := terrain.cells[target]
-	var rates: Dictionary = terrain.preset.cover
-	var table: Dictionary = rates.vehicle if unit.vehicle else rates.infantry
-	cover = int(table["dense" if cell.dense else cell.ground])
-	if cell.road:
-		cover = maxi(0,cover-int(rates.road_reduction))
+	cover = terrain.cover(target,unit.vehicle)
 	_rounding = config.damage.rounding
 	_per_weapon = config.damage.per_weapon
 	var gun: Dictionary = config.tank_gun
 	var distance := Rules.distance(origin,target)
-	if shooter in ["MBT","INF","REC"]:
+	if shooter in ["MBT","INF","REC","HAT","IFV"]:
 		mg = _round(gun.mg,gun.mg,distance)
 	if shooter=="SCT":
 		rifles = _round(config.suppressed_rifles,config.suppressed_rifles,distance)
@@ -129,11 +126,15 @@ func _init(config: Dictionary,terrain: Rules.Terrain,origin: Vector2i,facing: in
 		missile.reloading = reloading
 		rifles = _round(config.atgm.rifles,config.atgm.rifles,distance)
 		_rounds = [missile,rifles]
+	elif shooter=="IFV":
+		autocannon = _round(config.autocannon,config.autocannon,distance)
+		_rounds = [autocannon,mg]
 	elif shooter=="REC":
 		_rounds = [mg]
-	elif shooter=="INF":
-		rifles = _round(config.squad.rifles,config.squad.rifles,distance)
-		light_at = _round(config.squad.light_at,config.squad.light_at,distance)
+	elif shooter in ["INF","HAT"]:
+		var squad: Dictionary = config.heavy_squad if shooter=="HAT" else config.squad
+		rifles = _round(squad.rifles,squad.rifles,distance)
+		light_at = _round(squad.light_at,squad.light_at,distance)
 		_rounds = [rifles,light_at,mg]
 	else:
 		ap = _round(gun.ap,gun,distance)
@@ -158,13 +159,16 @@ func _round(profile: Dictionary,limits: Dictionary,distance: int) -> Round:
 	return result
 
 func _hp(points: int) -> int:
-	var offset := 5000
-	if _rounding=="down":
+	return round_damage(points,SCALE,_rounding)
+
+static func round_damage(points: int,scale: int,mode: String) -> int:
+	var offset := scale>>1
+	if mode=="down":
 		offset = 0
-	elif _rounding=="up":
-		offset = SCALE-1
+	elif mode=="up":
+		offset = scale-1
 	@warning_ignore("integer_division")
-	return (points+offset)/SCALE
+	return (points+offset)/scale
 
 ## AP and HE use one physical gun. An exact tie favors AP. A manual
 ## choice can show an ineffective round without changing the other gun.
@@ -176,6 +180,9 @@ func choose(weapon: Weapon) -> void:
 			if ap and ap.selected and he.selected:
 				ap.selected = ap.points>=he.points
 				he.selected = not ap.selected
+		Weapon.AC:
+			if not autocannon: return
+			autocannon.selected = not autocannon.selected and autocannon.available()
 		Weapon.AP:
 			if not ap: return
 			ap.selected = not ap.selected and ap.available()
@@ -199,6 +206,8 @@ func choose(weapon: Weapon) -> void:
 	_total()
 
 func ammo() -> String:
+	if autocannon:
+		return "AC" if autocannon.selected else ""
 	if not ap:
 		return ""
 	return "AP" if ap.selected else "HE" if he.selected else ""
@@ -239,6 +248,11 @@ func select_order(order: Dictionary) -> bool:
 			return false
 		rifles.selected = order.rifles
 		light_at.selected = order.light_at
+	elif autocannon:
+		if order.get("ammo") not in ["","AC"] or (order.ammo=="AC" and not autocannon.available()) \
+				or (order.ammo=="" and not order.mg) or order.has("rifles") or order.has("light_at"):
+			return false
+		autocannon.selected = order.ammo=="AC"
 	elif shooter=="REC":
 		# Use the vehicle packet's MG-only selection. Recon has no cannon.
 		if order.get("ammo")!="" or not order.mg or order.has("rifles") or order.has("light_at"):

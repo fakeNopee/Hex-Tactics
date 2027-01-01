@@ -29,7 +29,7 @@ func load_contacts(snapshot: Dictionary) -> void:
 	impact = {}
 	if snapshot.has("winner"):
 		for event: Dictionary in snapshot.events:
-			if event.kind=="hit":
+			if event.kind in ["hit","shell"]:
 				impact = event.duplicate()
 	spotted = 0
 	last_seen.clear()
@@ -46,6 +46,9 @@ func load_contacts(snapshot: Dictionary) -> void:
 			occupied[item.pos] = id
 			if side != seat:
 				spotted += 1
+		elif item.has("aboard"):
+			piece.merge(spec)
+			piece.merge(item,true)
 		elif item.has("last"):
 			last_seen.append({"code":spec.code,"pos":item.last,"age":item.age})
 		elif item.get("hp")==0:

@@ -284,6 +284,22 @@ func _house(at: Vector3,side: int) -> void:
 		var door := a+along*signum*0.03
 		quad(door-across*0.22,door+across*0.22,door+across*0.22+high*0.62,door-across*0.22+high*0.62,Color("524537"))
 
+## A pale tower with dark window bands and a stepped roof. Leave the
+## street center and the separate terrain-only picking mesh untouched.
+func _tower(at: Vector3) -> void:
+	for i in 4:
+		var along := Vector3.RIGHT.rotated(Vector3.UP,i*PI/2)*0.156
+		var across := along.cross(Vector3.UP)
+		for floor_index in 5:
+			var a := at+along-across+Vector3.UP*(floor_index*0.19)
+			var b := a+across*2
+			var h := Vector3.UP*0.19
+			quad(a,b,b+h,a+h,Color("eed9ae") if i%2 else Color("bdac90"))
+			var window := a+along*0.015+h*0.28+across*0.27
+			quad(window,window+across*1.46,window+across*1.46+h*0.44,window+h*0.44,Color("344555"))
+	stripe(at+Vector3.UP*0.954,0.36,0.36,Color("b05230"))
+	stripe(at+Vector3.UP*0.962,0.26,0.26,Color("f6ce77"))
+
 func _detail(p: Vector2i,tint: Color) -> void:
 	var v := point(p)
 	var cell := map.cells[p]
@@ -302,7 +318,9 @@ func _detail(p: Vector2i,tint: Color) -> void:
 			continue
 		var at := v+offset+Vector3.UP*0.008
 		if cell.ground=="buildings":
-			if cell.road or j%2==0:
+			if cell.tower and j==4:
+				_tower(at)
+			elif cell.road or j%2==0:
 				_house(at,j)
 		elif cell.ground == "forest":
 			if not cell.dense and j%2==1 and not cell.road:
@@ -367,7 +385,8 @@ func build(state: RefCounted) -> void:
 		var vehicle := Node3D.new()
 		add_child(vehicle)
 		models.append(vehicle)
-		make_model(vehicle,u.code,TEAMS[u.team])
+		if u.has("pos"):
+			make_model(vehicle,u.code,TEAMS[u.team])
 
 func box(root: Node3D, at: Vector3, dims: Vector3, tint: Color) -> void:
 	var item := MeshInstance3D.new()
@@ -423,7 +442,11 @@ func make_model(root: Node3D, kind: String, tint: Color) -> void:
 				box(root,at+Vector3(0.16,h,0.11),Vector3(0.51,0.08,0.07),dark)
 				box(root,at+Vector3(0.48,h,0.11),Vector3(0.16,0.055,0.055),body)
 		return
-	if kind == "INF":
+	if kind in ["INF","HAT"]:
+		if kind=="HAT":
+			box(root,Vector3(0.13,0.27,0),Vector3(0.22,0.37,0.57),tint)
+			box(root,Vector3(0.39,0.34,0),Vector3(0.76,0.13,0.12),dark)
+			box(root,Vector3(0.76,0.34,0),Vector3(0.14,0.17,0.16),body)
 		for at in [Vector3(-0.26,0,0.29),Vector3(-0.26,0,-0.29),Vector3(0.28,0,0)]:
 			box(root,at+Vector3.UP*0.2,Vector3(0.24,0.4,0.29),body)
 			box(root,at+Vector3.UP*0.48,Vector3(0.21,0.2,0.21),tint)
@@ -431,13 +454,36 @@ func make_model(root: Node3D, kind: String, tint: Color) -> void:
 		return
 	box(root,Vector3(0,0.24,0),Vector3(1.06,0.29,0.55),body)
 	for side in [-1,1]:
-		if kind == "MBT":
+		if kind in ["MBT","IFV","SPG"]:
 			box(root,Vector3(0,0.16,side*0.34),Vector3(1.15,0.29,0.2),dark)
 			box(root,Vector3(0,0.32,side*0.34),Vector3(1.12,0.05,0.2),body)
 		else:
 			for dx in [-0.33,0.33]:
 				box(root,Vector3(dx,0.16,side*0.28),Vector3(0.28,0.31,0.14),dark)
-	if kind == "MBT":
+	if kind=="SPG":
+		# Rear fighting compartment and elevated gun on a tracked hull.
+		box(root,Vector3(-0.2,0.5,0),Vector3(0.69,0.36,0.60),tint)
+		box(root,Vector3(-0.28,0.71,0.10),Vector3(0.28,0.06,0.23),body)
+		box(root,Vector3(0.16,0.56,0),Vector3(0.20,0.24,0.32),dark)
+		var mount := Node3D.new()
+		root.add_child(mount)
+		mount.position = Vector3(0.15,0.6,0)
+		mount.rotation.z = deg_to_rad(32)
+		box(mount,Vector3(0.44,0,0),Vector3(0.88,0.085,0.085),dark)
+		box(mount,Vector3(0.15,0,0),Vector3(0.30,0.14,0.14),body)
+		box(mount,Vector3(0.87,0,0),Vector3(0.13,0.13,0.14),tint)
+	elif kind=="IFV":
+		# High troop compartment with twin rear doors and a forward cupola.
+		box(root,Vector3(-0.15,0.44,0),Vector3(0.82,0.21,0.60),body)
+		for side in [-1,1]:
+			box(root,Vector3(-0.57,0.34,side*0.135),Vector3(0.035,0.34,0.23),tint)
+			box(root,Vector3(-0.27,0.56,side*0.15),Vector3(0.36,0.05,0.22),tint)
+			for i in 3:
+				box(root,Vector3(-0.42+0.15*i,0.46,side*0.31),Vector3(0.09,0.07,0.025),dark)
+		box(root,Vector3(0.19,0.59,0),Vector3(0.39,0.19,0.38),tint)
+		box(root,Vector3(0.54,0.61,0),Vector3(0.53,0.065,0.065),dark)
+		box(root,Vector3(0.1,0.77,-0.12),Vector3(0.025,0.39,0.025),dark)
+	elif kind == "MBT":
 		box(root,Vector3(-0.06,0.49,0),Vector3(0.57,0.23,0.51),tint)
 		box(root,Vector3(0.5,0.51,0),Vector3(0.79,0.105,0.105),dark)
 		box(root,Vector3(-0.12,0.63,0.07),Vector3(0.21,0.05,0.2),body)

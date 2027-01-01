@@ -1,5 +1,6 @@
 extends Control
 ## Screen-space tactical markers. Map and camera state live in the controller.
+const Session := preload("res://network/drill_session.gd")
 const Field := preload("res://view/field.gd")
 const Rules := preload("res://simulation/match.gd")
 const Gun := preload("res://simulation/tank_aim.gd")
@@ -23,7 +24,15 @@ var host: Node3D
 var buttons: Dictionary = {}
 var markers: Dictionary = {}
 var log_rect := Rect2()
+var clock_rect := Rect2()
 var font := ThemeDB.fallback_font
+var _flight_board := 0
+var _flight_turn := -1
+var _flight_start := -5000
+
+func _process(_delta: float) -> void:
+	if Time.get_ticks_msec()-_flight_start<3500:
+		queue_redraw()
 
 func label(x: float,y: float,caption: String,pt: int=17,tint: Color=PAPER,centered: bool=false) -> void:
 	if centered:
@@ -55,7 +64,7 @@ func unit_hit(p: Vector2, fallback: int) -> int:
 
 func blocked(p: Vector2) -> bool:
 	var bottom := size.y-108-(VOLLEY_HEIGHT if host.pinned_volley() else 0)
-	return p.y<76 or p.y>bottom or log_rect.has_point(p) or hit(p)!=""
+	return p.y<76 or p.y>bottom or log_rect.has_point(p) or clock_rect.has_point(p) or hit(p)!=""
 
 func screen(p: Vector2i) -> Vector2:
 	return host.cam.unproject_position(host.field.anchor(p))
@@ -271,6 +280,14 @@ func _draw() -> void:
 	var game: RefCounted = host.game
 	markers.clear()
 	log_rect = Rect2()
+	clock_rect = Rect2()
+	if host.session and host.session.review!=Session.Review.NONE:
+		_draw_balance(host.session)
+		return
+	if host.report_panel:
+		host.report_panel.draw(self,host.displayed_report())
+		_menu_clock()
+		return
 	if host.deck_panel:
 		host.deck_panel.draw(self)
 		return
@@ -292,7 +309,20 @@ func _draw() -> void:
 		return
 	var accent := CYAN if host.reverse else LIME
 	_draw_landmarks(game,px)
-	if not host.sight_mode and not host.rotate_mode:
+	if host.transfer in ["unload","exit"] and selected>=0:
+		for delta: Vector2i in Rules.DIR:
+			var dest: Vector2i = game.units[selected].pos+delta
+			var option: Dictionary = game.transport_preview(host.transfer,selected,dest)
+			if option.error=="":
+				hex(dest,Color(CYAN,0.28),CYAN,2)
+				if host.transfer=="exit":
+					var center := screen(dest)
+					draw_circle(center,14,INK)
+					label(center.x,center.y+5,str(option.left),15,CYAN,true)
+		if game.cells.has(host.transfer_dest):
+			var outline := LIME if host.review.error=="" else BAD
+			hex(host.transfer_dest,Color(outline,0.2),outline,4)
+	elif not host.sight_mode and not host.rotate_mode:
 		for p: Vector2i in host.reachable:
 			if not game.occupied.has(p):
 				hex(p,Color(0.53,0.94,1,0.16),Color("b1d6cc"))
@@ -318,13 +348,21 @@ func _draw() -> void:
 			draw_circle(at,6,col)
 			continue
 		var several := px>42
-		var text: String = u.code+("  "+str(int(u.hp)) if several else "")
-		var bw := (78 if several else 44)+int(u.code=="ATGM")*12
+		var text: String = u.code+("+" if game.passenger(i)>=0 else "")+("  "+str(int(u.hp)) if several else "")
+		var bw := (78 if several else 44)+int(u.code in ["ATGM","IFV"])*12
 		var top := at.y-px*0.53-20
 		markers[i] = Rect2(at.x-bw/2.0,top,bw,23)
 		panel(at.x-bw/2.0,top,bw,23,INK)
 		panel(at.x-bw/2.0,top,4,23,col)
 		label(at.x+2,top+17,text,14,col,true)
+		if u.team==(game.seat if game is RulesView else game.team) and game.recovery.jobs.has(i):
+			var x := at.x+bw/2.0+1
+			panel(x,top,21,23,INK)
+			if game.recovery.jobs[i].paused:
+				label(x+10,top+17,"Ⅱ",15,AMBER,true)
+			else:
+				panel(x+4,top+10,13,3,LIME)
+				panel(x+9,top+5,3,13,LIME)
 	if host.sight_mode:
 		draw_sight_map()
 	elif not host.route.is_empty():
@@ -350,6 +388,10 @@ func _draw() -> void:
 			a=b
 	if host.rotate_mode and not host.sight_mode:
 		draw_facing()
+	if not host.sight_mode and host.combat_enabled() and not host.finished():
+		var recent: Dictionary = game.impact if game is RulesView else host.battle().last_attack
+		if recent.get("kind")=="shell" and recent.turn+1==game.turn:
+			_draw_flight(game,recent)
 	panel(0,0,w,76,INK)
 	panel(0,74,w,2,team)
 	if not game.economy.is_empty() and not host.finished():
@@ -384,6 +426,7 @@ func _draw() -> void:
 	button(w-414,17,122,"Sight",host.sight_mode and not host.aim,"   L")
 	button(w-278,17,100,"Home")
 	button(w-165,17,141,"Controls",false,"   F1")
+	_draw_clock(game)
 	var y := h-108
 	panel(0,y,w,108,INK)
 	if host.aim:
@@ -400,16 +443,32 @@ func _draw() -> void:
 	var status: String = host.message
 	if selected>=0:
 		var u: Dictionary = game.units[selected]
-		label(44,y+36,game.label(u.pos)+"    /    "+u.code+"    /    "+str(int(u.hp))+" HP",15,team)
-		label(44,y+73,u.name,22)
+		var placement := ""
+		if game.cells[u.pos].tower:
+			placement = "   /   Street" if u.vehicle else "   /   Roof +%d" % game.terrain.preset.sight.tower_levels
+		label(44,y+36,"%s   /   %s   /   %d HP%s" % [game.label(u.pos),u.code,u.hp,placement],15,team)
+		var rider: int = game.passenger(selected)
+		var title: String = u.name if rider<0 else "IFV   /   "+game.units[rider].code+" aboard"
+		label(44,y+73,title,21)
+		if rider>=0 and host.input_enabled():
+			button(747,y+15,133,"Unload",host.transfer=="unload","   P")
+			if game.active<0 and (not host.has_pending_move() or host.transfer in ["unload","exit"]) and not host.rotate_mode:
+				button(892,y+15,204,"Exit squad",host.transfer=="exit","   Shift+P")
+		elif host.can_board():
+			button(747,y+15,143,"Swap" if host.transfer=="board" else "Board",false,"   P")
 		label(336,y+36,"MOVEMENT",14,MUTE)
 		label(336,y+73,"%d / %d MP" % [u.left,u.mp],22,accent)
-		if u.vehicle:
-			button(496,y+15,118,"Reverse",host.reverse,"   V")
-		button(627,y+15,108,"Facing",host.rotate_mode,"   F")
+		if host.transfer in ["unload","exit"]:
+			button(496,y+15,108,"Cancel")
+		else:
+			if u.vehicle:
+				button(496,y+15,118,"Reverse",host.reverse,"   V")
+			button(627,y+15,108,"Facing",host.rotate_mode,"   F")
 		if status=="" and host.combat_enabled() and Gun.armed(u.code):
 			if int(u.get("primary_ready",0))>game.turn:
 				var detail := "Missile ready turn %d   /   G to aim rifles" if u.code=="ATGM" else "Cannon ready turn %d   /   G to aim MG"
+				if u.code=="SPG":
+					detail = "Howitzer reloading   /   Ready turn %d"
 				status = detail % u.primary_ready
 				accent = AMBER
 			else:
@@ -422,7 +481,19 @@ func _draw() -> void:
 	else:
 		label(44,y+44,"Select a friendly unit",22)
 		label(44,y+73,"Left-click a team marker",16,MUTE)
-	if host.swapping>=0:
+	if host.transfer!="":
+		if host.transfer_dest==Rules.NONE:
+			status = "Exit squad   /   Numbers show MP left" if host.transfer=="exit" else "Unload   /   Choose a hex to end the turn"
+		elif host.review.error!="":
+			status = host.review.error
+			accent = BAD
+		elif host.transfer=="exit":
+			status = "Exit at %s   /   %d MP cost   /   %d MP left" % [game.label(host.transfer_dest),host.review.cost,host.review.left]
+		elif host.transfer=="board":
+			status = "Board at %s   /   %d MP   /   Ends turn" % [game.label(host.transfer_dest),host.review.cost]
+		else:
+			status = "%s at %s   /   Ends turn" % [host.transfer.capitalize(),game.label(host.transfer_dest)]
+	elif host.swapping>=0:
 		status = "Swap   %s %d MP  /  %s %d MP   •   %d MP left" % [game.units[selected].code,host.review.first,game.units[host.swapping].code,host.review.second,game.units[selected].left-host.review.first]
 		if host.review.error != "":
 			status = host.review.error
@@ -440,17 +511,42 @@ func _draw() -> void:
 			accent = BAD
 	elif host.rotate_mode:
 		status = "Click a line   /   %d MP   •   Cyan is current" % int(game.config.turn_cost)
+	if host.input_enabled() and selected>=0 and not game.economy.is_empty():
+		var job: Dictionary = game.recovery.jobs.get(selected,{})
+		if not job.is_empty():
+			if not host.route.is_empty() or host.swapping>=0 or host.transfer=="board":
+				if host.review.get("error","")=="":
+					status += "   /   Stops recovery"
+					accent = AMBER
+			elif not host.has_pending_move() and not host.rotate_mode:
+				var next: Dictionary = game.recovery_quote(selected)
+				var state := "Paused for funds" if job.paused else "Recovering"
+				status = "%s   /   Next +%d HP for %d cr   /   Moving or firing stops recovery" % [state,next.remaining-next.before,next.cost]
+				accent = AMBER if job.paused else LIME
+		elif not host.has_pending_move() and not host.rotate_mode and game.recovery_error(selected)=="":
+			button(w-340,y+32,135,"Repair" if game.units[selected].vehicle else "Replenish",false,"   R")
+		if game.recovery.jobs.has(host.swapping) and job.is_empty() and host.transfer=="" and host.review.get("error","")=="":
+			status += "   /   Stops recovery"
+			accent = AMBER
 	label(496,y+86,status,16,accent)
 	_draw_station(game,selected,y)
 	var preview: bool = host.has_pending_move()
 	if preview or host.rotate_mode:
-		button(w-482,y+32,100,"Cancel")
+		var dismount: bool = host.transfer in ["unload","exit"]
+		if not dismount:
+			button(w-482,y+32,100,"Cancel")
 		var facing_ok: bool = host.facing < 0 or (game.turn_price(selected,host.facing)>0 and game.turn_price(selected,host.facing)<=game.units[selected].left)
 		if preview and facing_ok and (host.review.is_empty() or host.review.error==""):
-			button(w-370,y+32,151,"Confirm",true,"   Enter")
+			if dismount:
+				button(612,y+15,126,"Confirm",true,"  Enter")
+			else:
+				button(w-370,y+32,151,"Confirm",true,"   Enter")
 	if host.input_enabled():
 		button(w-195,y+32,171,"End turn",not preview,"   Space")
 	draw_terrain(game,y,selected)
+	if host.recovery_review:
+		_confirm_recovery(game,selected)
+		return
 	if host.diagnostics and not host.session and not host.fog:
 		panel(20,94,384,146,INK)
 		label(36,121,"DEVELOPER   /   LOCAL    •    F3",16,LIME)
@@ -462,6 +558,58 @@ func _draw() -> void:
 		return
 	if host.help:
 		_draw_help(game)
+
+func _menu_clock() -> void:
+	var timer: Session.MatchClock = host.match_timer()
+	if not timer or not timer.timed() or host.finished() or host.passing:
+		return
+	var seat: int = host.session.seat if host.session else host.game.team
+	if timer.side==seat:
+		panel(8,8,152,36,INK)
+		label(84,32,"Time    "+timer.display(seat,Time.get_ticks_msec()),17,AMBER,true)
+
+func _draw_clock(game: Rules) -> void:
+	var timer: Session.MatchClock = host.match_timer()
+	if not timer:
+		return
+	var seat: int = host.session.seat if host.session else game.team
+	var waiting: bool = host.session!=null and host.session.pending_vote>=0
+	var incoming := timer.offer==1-seat
+	var hint := timer.offer<0 and timer.suggestion[seat]
+	var count := 1 if host.showing_fog() or not timer.timed() else 2
+	var width := count*128+18+(222 if incoming else 132)
+	var x := (size.x-width)/2.0
+	clock_rect = Rect2(x,82,width,82 if hint or incoming else 54)
+	draw_rect(clock_rect,INK)
+	var now := Time.get_ticks_msec()
+	for i in count:
+		var player := i if count==2 else seat
+		var left := x+6+i*128
+		var tint: Color = Field.TEAMS[player]
+		var active := game.team==player
+		if active:
+			panel(left,88,122,42,Color("263b40"))
+			panel(left,88,3,42,tint)
+		var time := timer.display(player,now)
+		if timer.timed():
+			label(left+12,114,"BLU" if player==0 else "RED",14,tint)
+			var low := active and timer.remaining(player,now)<=30000
+			label(left+82,116,time,17 if time.length()>5 else 21,AMBER if low else PAPER if active else MUTE,true)
+		else:
+			label(left+61,115,time,16,MUTE,true)
+	var start := x+count*128+12
+	if waiting:
+		label(start+65,115,"Waiting…",16,MUTE,true)
+	elif incoming:
+		button(start,88,116,"Accept draw",true)
+		button(start+122,88,100,"Decline")
+	elif timer.offer==seat:
+		button(start,88,132,"Withdraw")
+	else:
+		button(start,88,132,"Offer draw")
+	if incoming or hint:
+		var note := "Opponent offers a draw" if incoming else "Quiet turns    /    Consider a draw"
+		label(size.x/2,154,note,15,AMBER,true)
 
 func _draw_deployment(plan: Plan,accent: Color,px: float) -> void:
 	var w := size.x
@@ -500,7 +648,7 @@ func _draw_deployment(plan: Plan,accent: Color,px: float) -> void:
 		var tag := Rect2(at.x-26,at.y-px*0.51-17,52,21)
 		markers[placed] = tag
 		draw_rect(tag,INK)
-		label(at.x,tag.position.y+16,unit.code,14,tint,true)
+		label(at.x,tag.position.y+16,unit.code+("+" if plan.passenger(placed)>=0 else ""),14,tint,true)
 	panel(0,0,w,88,INK)
 	panel(0,86,w,2,accent)
 	panel(28,21,5,45,accent)
@@ -544,11 +692,11 @@ func _draw_deployment(plan: Plan,accent: Color,px: float) -> void:
 		draw_rect(rect,Color("28434a") if chosen or rect.has_point(get_local_mouse_position()) else Color("1b3135"))
 		if chosen:
 			draw_rect(rect,LIME,false,2)
-		label(52,top+27,"%d    %s" % [i+1,spec.name],16,PAPER if available else MUTE)
+		label(52,top+27,"%d    %s" % [i+1,"Howitzer" if spec.code=="SPG" else spec.name],16,PAPER if available else MUTE)
 		label(52,top+51,"%s    /    %d left" % [spec.code,left],14,MUTE)
 		label(277,top+41,"%d cr" % cost,16,LIME if available else AMBER,true)
 		row += 1
-	label(46,y+578,"%d placed    /    %d cr unspent" % [plan.occupied.size(),plan.credits],16,PAPER)
+	label(46,y+578,"%d placed    /    %d cr unspent" % [plan.formation.size(),plan.credits],16,PAPER)
 	var x := w-320
 	var info_height := 345 if host.session else 271
 	panel(x,y,296,info_height,INK)
@@ -563,7 +711,10 @@ func _draw_deployment(plan: Plan,accent: Color,px: float) -> void:
 	label(x+20,y+160,"S    /    Spawn "+plan.label(spawn),16,AMBER)
 	label(x+20,y+187,"Keep clear for reinforcements.",15,MUTE)
 	label(x+20,y+224,"Unspent credits carry over.",15,PAPER)
-	label(x+20,y+247,"A coin toss decides who starts.",15,PAPER)
+	var opening := "A coin toss decides who starts."
+	if host.session and host.session.match_number>1:
+		opening = ("Blue" if host.session.view.first_side==0 else "Red")+" moves first this match."
+	label(x+20,y+247,opening,15,PAPER)
 	if host.session:
 		panel(x+20,y+267,256,1,LINE)
 		label(x+20,y+297,"Clock visible when one is ready.",15,MUTE)
@@ -580,10 +731,21 @@ func _draw_deployment(plan: Plan,accent: Color,px: float) -> void:
 	var detail := "Place units on highlighted hexes. Only you can see your army."
 	if card>=0:
 		note = "Place "+plan.config.roster[card].name.to_lower()
+		if not plan.config.roster[card].vehicle and "IFV" in plan.reserves.decks[plan.team]:
+			detail = "Click a free hex or an empty IFV to board."
 	elif selected>=0:
 		var u := plan.units[selected]
-		note = u.name+"    /    "+plan.label(u.pos)+"    /    "+COMPASS[u.facing]
-		detail = "Click an empty hex to move. Rotation and refunds are free."
+		if u.has("aboard"):
+			note = u.name+" aboard IFV    /    "+plan.label(plan.units[u.aboard].pos)
+			detail = "Click a free hex or another empty IFV. Delete refunds the squad."
+		else:
+			note = u.name+"    /    "+plan.label(u.pos)+"    /    "+COMPASS[u.facing]
+			detail = "Click an empty hex to move. Rotation and refunds are free."
+			var rider := plan.passenger(selected)
+			if rider>=0:
+				detail = plan.units[rider].name+" aboard. Delete refunds both."
+			elif u.code=="IFV":
+				detail = "Select infantry, then click this IFV to load."
 	if plan.ready:
 		note = "Ready    /    Waiting for opponent"
 		detail = "Unready to edit before deployment locks."
@@ -593,7 +755,10 @@ func _draw_deployment(plan: Plan,accent: Color,px: float) -> void:
 	label(28,bottom+74,host.message if host.message!="" else detail,16,AMBER if host.message!="" else MUTE)
 	if active:
 		if selected>=0:
-			button(w-799,bottom+32,143,"Rotate",false,"   F")
+			if plan.passenger(selected)>=0:
+				button(w-968,bottom+32,155,"Passenger",false,"   P")
+			if plan.units[selected].has("pos"):
+				button(w-799,bottom+32,143,"Rotate",false,"   F")
 			button(w-642,bottom+32,155,"Refund",false,"   Del")
 		if plan.can_undo():
 			button(w-473,bottom+32,143,"Undo",false,"   Z")
@@ -608,6 +773,7 @@ func _draw_help(game: Rules) -> void:
 	var h := size.y
 	buttons.clear()
 	panel(0,0,w,h,Color(0.02,0.06,0.07,0.78))
+	_menu_clock()
 	if host.online_seat >= 0:
 		draw_online()
 		return
@@ -617,10 +783,16 @@ func _draw_help(game: Rules) -> void:
 	var x := w/2-354
 	var y := h/2-288
 	panel(x,y,708,576,INK)
-	label(x+32,y+51,"FIELD MANUAL    /    "+("DEPLOYMENT" if game is Plan else "MOVEMENT & COMBAT"),24,LIME)
-	var rows := ["Left click|Select a friendly unit or clear selection","Right click|Preview a route or an adjacent friendly swap","Right drag|Trace from your unit. Drag back to undo a step.","Enter  /  repeat click|Confirm the current order","Esc  /  Backspace|Cancel the preview","V  /  Reverse|Reverse with a vehicle. Costs 1 extra MP per hex.","F  /  Facing|Click a line, then Enter or click again. Costs 1 MP.","Space|End turn or pass. Only one unit acts per turn.","WASD  /  middle drag|Pan the camera","Wheel  /  Q E|Zoom to cursor or rotate by 60 degrees","Alt + middle drag|Orbit and tilt. Home resets the view.","Hold I|Inspect elevation and compare terrain costs."]
+	if host.record:
+		label(x+32,y+51,"FIELD MANUAL",24,LIME)
+		button(x+362,y+22,150,"Report",false,"   F4")
+	else:
+		label(x+32,y+51,"FIELD MANUAL    /    DEPLOYMENT",24,LIME)
+	var rows := ["Left click|Select a friendly unit or clear selection","Right click|Preview a route or an adjacent friendly swap","Right drag|Trace from your unit. Drag back to undo a step.","Enter  /  repeat click|Confirm the current order","Esc  /  Backspace|Cancel the preview","V  /  Reverse|Reverse with a vehicle. Costs %d extra MP per hex." % game.config.reverse_extra,"F  /  Facing|Click a line, then Enter or click again. Costs %d MP." % game.config.turn_cost,"Space|End turn or pass. Only one unit acts per turn.","WASD  /  middle drag|Pan the camera","Wheel  /  Q E|Zoom to cursor or rotate by 60 degrees","Alt + middle drag|Orbit and tilt. Home resets the view.","Hold I|Inspect elevation and compare terrain costs."]
 	if not game.economy.is_empty():
-		rows[7] = "Space   /   B|End turn   /   Recruit using this turn’s activation."
+		rows[7] = "Space  /  B  /  R|End turn   /   Recruit   /   Repair or replenish."
+		if "IFV" in game.reserves.decks[game.seat if game is RulesView else game.team]:
+			rows[1] = "Right click   /   P|Board an empty IFV. P swaps. Shift+P exits."
 	rows.append("L  /  Tab|Inspect vision. Tab changes observer. Esc exits.")
 	rows.append("G  /  Tab|Aim and cycle targets. 1–3 select weapons. 0 resets.")
 	if host.session:
@@ -630,7 +802,7 @@ func _draw_help(game: Rules) -> void:
 	else:
 		rows.append("X  /  Enter|Review a shot, then confirm. Esc goes back.")
 	if game is Plan:
-		rows = ["Click a card  /  1–6|Choose a unit from your deck.",
+		rows = ["Click a card  /  1–%d|Choose a unit from your deck." % game.config.roster.size(),
 			"Click an empty hex|Buy or move within the highlighted area.",
 			"Click a unit|Select it to move, rotate or refund.",
 			"F|Rotate one step at no cost.",
@@ -643,7 +815,7 @@ func _draw_help(game: Rules) -> void:
 			"Unready|Resume editing before both players are ready.",
 			"Shared timer|Visible when a player is ready. Up to 90 seconds.",
 			"Timeout|A missing command deploys automatically.",
-			"First turn|A coin toss decides which army moves first."]
+			"IFV   /   P|Place infantry on an IFV. P selects the passenger."]
 	for i in range(rows.size()):
 		var pair: PackedStringArray = rows[i].split("|")
 		label(x+32,y+90+i*25,pair[0],16,CYAN)
@@ -653,7 +825,7 @@ func _draw_help(game: Rules) -> void:
 		if host.session.online and host.session.seat == 0:
 			label(x+32,y+468,"After leaving, disable the UDP tunnel in playit.",16,CYAN)
 	elif host.fog:
-		label(x+32,y+465,"Only current contacts can be targeted. Amber marks the last sighting.",16,AMBER)
+		label(x+32,y+465,"Only howitzers can fire blind. Amber marks the last sighting.",16,AMBER)
 		label(x+32,y+488,"Firing makes your unit easier to spot until your next turn.",16,MUTE)
 		button(x+32,y+503,132,"Restart")
 		button(x+180,y+503,150,"Leave fog")
@@ -677,14 +849,20 @@ func _attack_report(game: Rules) -> void:
 		shot = game.impact
 		if shot.is_empty():
 			return
+		if shot.kind=="shell":
+			_shell_report(game,shot)
+			return
 		target = shot
 		heading = "TURN %02d    /    INCOMING FIRE" % shot.turn
 	else:
 		shot = host.battle().last_attack
 		if shot.is_empty() or shot.turn+1!=game.turn:
 			return
+		if shot.kind=="shell":
+			_shell_report(game,shot)
+			return
 		target = shot.changes[1]
-		var weapons := _weapons(shot,true)
+		var weapons := _weapons(shot,true,game.units[shot.changes[0].id].code)
 		var side := "BLUE" if shot.team==0 else "RED"
 		heading = "TURN %02d    /    %s FIRED    /    %s" % [shot.turn,side,weapons]
 	var outcome := "%d → %d HP" % [shot.before,shot.remaining] if shot.remaining else "Destroyed"
@@ -705,13 +883,16 @@ func _draw_recruitment(game: Rules) -> void:
 			indices.append(i)
 	var panel_width := width*maxi(4,indices.size())+40
 	var x := (size.x-panel_width)/2
-	var y := (size.y-446)/2
+	var can_load: bool = host.recruit_index>=0 and game.config.roster[host.recruit_index].code=="IFV"
+	var cargo: int = host.recruit_cargo
+	var extra := 58 if can_load else 0
+	var y := (size.y-446-extra)/2
 	var spawn: int = host.recruit_spawn
 	var index: int = host.recruit_index
 	var credits: int = game.economy.credits
 	var team: Color = Field.TEAMS[game.team]
 	panel(0,0,size.x,size.y,Color(0.02,0.06,0.07,0.55))
-	panel(x,y,panel_width,446,INK)
+	panel(x,y,panel_width,446+extra,INK)
 	panel(x,y,panel_width,4,team)
 	label(x+26,y+48,"Reinforcements",27)
 	label(x+panel_width-134,y+45,"%d credits" % credits,20,LIME,true)
@@ -727,7 +908,7 @@ func _draw_recruitment(game: Rules) -> void:
 		draw_rect(rect,Color("30494c") if selected or rect.has_point(get_local_mouse_position()) else Color("1d3033"))
 		draw_rect(rect,LIME if selected else LINE,false,2 if selected else 1)
 		label(at,y+131,"%d    %s" % [i+1,spec.code],15,CYAN)
-		label(at,y+159,spec.name,16,PAPER)
+		label(at,y+159,"Howitzer" if spec.code=="SPG" else "IFV" if spec.code=="IFV" else spec.name,16,PAPER)
 		label(at,y+190,"%d cr" % spec.price,20,LIME if credits>=spec.price and stock>0 else AMBER)
 		label(at,y+216,"%d left    /    %d MP" % [stock,spec.mp],15,MUTE if stock>0 else AMBER)
 	for side in 2:
@@ -740,17 +921,25 @@ func _draw_recruitment(game: Rules) -> void:
 			status = "Occupied"
 		button(x+26+side*(panel_width-40)/2,y+255,(panel_width-64)/2,zone,side==spawn,"    /    "+game.label(p)+"    /    "+status)
 	var note := "Choose a unit above and a controlled spawn."
-	var error := game.purchase_error(index,spawn)
+	if can_load:
+		var loadout := "Empty"
+		if cargo>=0:
+			loadout = "%s   +%d cr" % [game.config.roster[cargo].name,game.config.roster[cargo].price]
+		button(x+26,y+310,panel_width-52,"Passenger",cargo>=0,"    [P]    /    "+loadout+"     •     Click to cycle")
+		y += extra
+	var error := game.purchase_error(index,spawn,cargo)
 	if game.active!=-1:
 		note = "A unit has already acted this turn."
 	elif index>=0:
 		var price := int(game.config.roster[index].price)
+		if cargo>=0:
+			price += int(game.config.roster[cargo].price)
 		note = error
 		if error=="Insufficient credits":
 			note = "Short by %d credits." % (price-credits)
 		elif error=="":
 			var facing := "east" if spawn==0 else "west"
-			note = "%s at %s facing %s    /    %d credits left" % [game.config.roster[index].name,
+			note = "%s at %s facing %s    /    %d credits left" % [("IFV bundle %d cr" % price) if cargo>=0 else game.config.roster[index].name,
 				game.label(game.terrain.spawns[spawn]),facing,credits-price]
 	label(x+26,y+351,note,18,AMBER if error!="" and (index>=0 or game.active!=-1) else PAPER)
 	var seen: Array = []
@@ -769,12 +958,37 @@ func _draw_recruitment(game: Rules) -> void:
 		panel(x+panel_width-376,y+376,350,42,Color("203234"))
 		label(x+panel_width-201,y+403,"Recruit",16,MUTE,true)
 
+func _confirm_recovery(game: Rules,id: int) -> void:
+	buttons.clear()
+	var unit := game.units[id]
+	var spec: Dictionary = game.config.roster[game.reserves.types[id]]
+	var quote := game.recovery_quote(id)
+	var cost := Rules.Recovery.total(spec,game.terrain.preset.recovery,int(spec.hp)-int(unit.hp))
+	var x := size.x/2-328
+	var y := size.y/2-193
+	var title := "Repair vehicle" if unit.vehicle else "Replenish squad"
+	panel(0,0,size.x,size.y,Color(0.02,0.06,0.07,0.55))
+	panel(x,y,656,386,INK)
+	panel(x,y,656,4,LIME)
+	label(x+28,y+39,"%s    /    %s    /    %s" % [unit.code,game.label(unit.pos),game.cells[unit.pos].zone.to_upper()],16,CYAN)
+	label(x+28,y+84,"%s?     %d / %d HP" % [title,unit.hp,spec.hp],27)
+	label(x+28,y+125,"First payment at the end of turn %d, after income" % (game.turn+2),19)
+	label(x+28,y+158,"+%d HP for %d cr     /     %d cr total to reach full health" % [quote.remaining-quote.before,quote.cost,cost],19,LIME)
+	label(x+28,y+201,"Starting ends your turn. Other units can act while this one recovers.",16)
+	label(x+28,y+231,"Older orders are paid first. Insufficient funds pause a payment.",16,MUTE)
+	label(x+28,y+261,"Moving, firing, taking damage or losing control stops recovery.",16,AMBER)
+	button(x+28,y+309,242,"Cancel",false,"    Esc")
+	button(x+288,y+309,340,"Start recovery",true,"    Enter")
+
 func _confirm_shot(game: Rules) -> void:
 	buttons.clear()
 	var x := size.x/2-300
 	var y := (size.y-108-VOLLEY_HEIGHT)/2-95
 	var hit: Volley = host.pinned_volley()
 	var order: Dictionary = host.fire_order
+	if order.kind=="shell":
+		_confirm_shell(game,order)
+		return
 	var target := game.units[order.target]
 	var side := "Blue" if order.team==0 else "Red"
 	panel(0,0,size.x,size.y,Color(0.02,0.06,0.07,0.48))
@@ -797,7 +1011,7 @@ func _confirm_shot(game: Rules) -> void:
 					survivors = true
 			if not survivors:
 				note = "Last enemy command vehicle. %s wins this battle." % side
-	elif order.get("ammo","")!="":
+	elif order.get("ammo","") in ["AP","HE"]:
 		note += " Cannon ready on turn %d." % Gun.next_primary_turn(game,"MBT")
 	elif order.get("missile",false):
 		note += " Missile ready on turn %d." % Gun.next_primary_turn(game,"ATGM")
@@ -807,13 +1021,15 @@ func _confirm_shot(game: Rules) -> void:
 
 func _victory(game: Rules) -> void:
 	buttons.clear()
-	var side := "Blue" if game.team==0 else "Red"
+	var side := "Blue" if game.winner==0 else "Red"
 	var x := size.x/2-285
 	var show_decks := not game.economy.is_empty()
 	var h := 350 if show_decks else 268
+	if host.session:
+		h += 79
 	var y := (size.y-h)/2
 	var draw_game: bool = game.winner==Rules.Deck.DRAW
-	var accent: Color = CYAN if draw_game else Field.TEAMS[game.team]
+	var accent: Color = CYAN if draw_game else Field.TEAMS[game.winner]
 	if host.showing_fog():
 		panel(0,0,size.x,size.y,Color("091618"))
 	else:
@@ -823,7 +1039,14 @@ func _victory(game: Rules) -> void:
 	label(x+285,y+47,"%s    /    TURN %02d" % [game.terrain.preset.name.to_upper(),game.turn],16,MUTE,true)
 	label(x+285,y+107,"Draw" if draw_game else side+" wins",42,accent,true)
 	var reason := "Both decks contain only command vehicles."
-	if not draw_game:
+	var shot: Dictionary = game.impact if game is RulesView else host.battle().last_attack
+	if game.end_reason!=Rules.End.NONE:
+		reason = Rules.END_TEXT[game.end_reason]
+		if game.end_reason==Rules.End.TIME:
+			reason = ("Blue" if game.team==0 else "Red")+" ran out of time."
+	elif shot.get("kind")=="shell":
+		reason = "Both sides lost their last command." if draw_game else "Last command destroyed by artillery."
+	elif not draw_game:
 		var target: Vector2i = game.impact.pos if game is RulesView else host.battle().last_attack.changes[1].pos
 		reason = "Last enemy command vehicle destroyed at "+game.label(target)
 	label(x+285,y+149,reason,18,PAPER,true)
@@ -833,12 +1056,30 @@ func _victory(game: Rules) -> void:
 			label(x+120,y+195+34*i,"   /   ".join(game.reserves.decks[i]),16)
 	var row := y+h-78
 	if host.session:
-		button(x+155,row,260,"Leave",true,"    Esc")
-	elif host.fog:
-		button(x+35,row,244,"Leave fog")
-		button(x+291,row,244,"Restart",true,"    R")
+		var link: Session = host.session
+		var prompt := "Both players must choose Rematch."
+		if not link.live:
+			prompt = "Disconnected. The result is final."
+		elif link.rematch_ready:
+			prompt = "Starting rematch…" if link.opponent_rematch else "Waiting for your opponent…"
+		elif link.opponent_rematch:
+			prompt = "Your opponent wants a rematch."
+		label(x+285,row-53,prompt,19,CYAN if link.opponent_rematch else PAPER,true)
+		var next := "Red" if link.view.first_side==0 else "Blue"
+		var note := "Same settings    /    "+next+" moves first" if link.live else "Save your reports before leaving."
+		label(x+285,row-26,note,16,MUTE,true)
+		button(x+36,row,144,"Report",false,"   F4")
+		if link.live and not link.rematch_ready:
+			button(x+192,row,187,"Rematch",true,"    R")
+		button(x+391,row,143,"Leave",false,"    Esc")
+		return
+	if host.record:
+		button(x+165,row,120,"Report",false,"   F4")
+	if host.fog:
+		button(x+35,row,118,"Leave fog")
+		button(x+297,row,238,"Restart",true,"    R")
 	else:
-		button(x+155,row,260,"Restart",true,"    R")
+		button(x+297,row,238,"Restart",true,"    R")
 
 func _sight_ray(a: Vector2,b: Vector2,trace: Terrain.Trace,width: float) -> void:
 	var hit := a.lerp(b,trace.hit_fraction)
@@ -868,6 +1109,9 @@ func draw_sight_map() -> void:
 	var trace: Terrain.Trace = host.sight
 	if host.aim:
 		_draw_gun_range(host.aim)
+		if host.aim.shooter=="SPG":
+			_draw_blast(host.game)
+			return
 	for p: Vector2i in host.vision:
 		hex(p,Color(LIME,0.12),Color(LIME,0.74),1.5)
 	if host.hover != Rules.NONE and host.hover != host.sight_from and (not trace or host.hover != trace.finish):
@@ -893,7 +1137,7 @@ func draw_sight_map() -> void:
 		end_color = _aim_color(host.aim_check)
 	hex(trace.finish,Color(end_color,0.12),end_color,3)
 	var a: Vector2 = host.cam.unproject_position(host.field.anchor(trace.start,trace.eye))
-	var b: Vector2 = host.cam.unproject_position(host.field.anchor(trace.finish,trace.eye))
+	var b: Vector2 = host.cam.unproject_position(host.field.anchor(trace.finish,trace.target_eye))
 	draw_line(screen(trace.start),a,CYAN,2)
 	draw_line(screen(trace.finish),b,PAPER,2)
 	_sight_ray(a,b,trace,3)
@@ -936,10 +1180,10 @@ func _draw_gun_range(aim: Gun) -> void:
 				var dir := Vector2.RIGHT.rotated(i*PI/2)
 				draw_line(at+dir*(radius-5),at+dir*(radius+5),col,3,true)
 
-func _weapons(selection: Dictionary,compact: bool = false) -> String:
+func _weapons(selection: Dictionary,compact: bool = false,shooter: String = "") -> String:
 	var names := PackedStringArray()
 	if selection.get("ammo","")!="":
-		names.append(selection.ammo+("" if compact else " cannon"))
+		names.append("Autocannon" if selection.ammo=="AC" else selection.ammo+("" if compact else " cannon"))
 	if selection.get("rifles",false):
 		names.append("Rifles")
 	if selection.get("suppressed",false):
@@ -949,7 +1193,7 @@ func _weapons(selection: Dictionary,compact: bool = false) -> String:
 	if selection.get("mg",false):
 		names.append("MG" if compact or selection.has("rifles") else "Machine gun")
 	if selection.get("light_at",false):
-		names.append("Light AT")
+		names.append("AT gun" if shooter=="HAT" else "Light AT")
 	return " + ".join(names) if not names.is_empty() else "No weapons selected"
 
 func _aim_description(game: Rules,shot: Gun.Check) -> String:
@@ -965,14 +1209,14 @@ func _aim_description(game: Rules,shot: Gun.Check) -> String:
 		Gun.Status.BLOCKED:
 			var block := shot.trace.first_block
 			if block.obstacle==Terrain.Obstacle.DENSE:
-				return "Dense forest at "+game.label(block.forest_hex)
+				return ("Buildings at " if game.cells[block.forest_hex].ground=="buildings" else "Dense forest at ")+game.label(block.forest_hex)
 			for p in block.hexes:
 				if game.cells[p].level>=block.level:
 					return "Terrain blocks at "+game.label(p)
 	if shot.volley:
 		var hit := shot.volley
 		if host.sight_pin!=Rules.NONE:
-			return _weapons(hit.selection())
+			return _weapons(hit.selection(),false,hit.shooter)
 		var zone := "Infantry" if hit.sector.is_empty() else hit.sector.capitalize()+" "+str(hit.armor)
 		return "%s   /   %d damage" % [zone,hit.damage]
 	return "Clear arc   /   No contact"
@@ -994,7 +1238,7 @@ func _armor_dial(hit: Volley,center: Vector2) -> void:
 func _weapon(x: float,y: float,key: String,shortcut: int,round_info: Volley.Round,vehicle: bool) -> void:
 	var suffix := "  [%d]" % shortcut
 	if round_info.available():
-		if vehicle and key!="Rifles":
+		if vehicle and key not in ["Rifles","Autocannon"]:
 			suffix += ("  PEN " if key in ["Light AT","Missile"] else "   /   PEN ")+str(round_info.penetration)
 		button(x,y+17,164,key,round_info.selected,suffix)
 	else:
@@ -1025,16 +1269,20 @@ func _volley_bar(hit: Volley,y: float) -> void:
 		_weapon(x+80,y,"Missile",1,hit.missile,vehicle)
 		_weapon(x+256,y,"Rifles",2,hit.rifles,vehicle)
 		auto_x = x+432
+	elif hit.shooter=="IFV":
+		_weapon(x+80,y,"Autocannon",1,hit.autocannon,vehicle)
+		_weapon(x+256,y,"MG",2,hit.mg,vehicle)
+		auto_x = x+432
 	elif hit.shooter in ["REC","SCT"]:
 		if hit.shooter=="SCT":
 			_weapon(x+166,y,"Rifles",1,hit.rifles,vehicle)
 		else:
 			_weapon(x+166,y,"MG",1,hit.mg,vehicle)
 		auto_x = x+342
-	elif hit.shooter=="INF":
+	elif hit.shooter in ["INF","HAT"]:
 		_weapon(x,y,"Rifles",1,hit.rifles,vehicle)
 		_weapon(x+176,y,"MG",2,hit.mg,vehicle)
-		_weapon(x+352,y,"Light AT",3,hit.light_at,vehicle)
+		_weapon(x+352,y,"AT gun" if hit.shooter=="HAT" else "Light AT",3,hit.light_at,vehicle)
 	else:
 		_weapon(x,y,"AP",1,hit.ap,vehicle)
 		_weapon(x+176,y,"HE",2,hit.he,vehicle)
@@ -1070,6 +1318,9 @@ func _pitch_gauge(aim: Gun,shot: Gun.Check,x: float,y: float) -> void:
 
 func draw_aim_panel(game: Rules,y: float) -> void:
 	var aim: Gun = host.aim
+	if aim.shooter=="SPG":
+		_shell_panel(game,aim,y)
+		return
 	var shot: Gun.Check = host.aim_check
 	var col := _aim_color(shot) if shot else CYAN
 	panel(24,y+18,5,72,col)
@@ -1082,7 +1333,7 @@ func draw_aim_panel(game: Rules,y: float) -> void:
 	elif aim.reloading:
 		label(45,y+30,"MG    /    %s    /    CANNON RELOADING" % source,14,AMBER)
 	else:
-		var title: String = {"INF":"RIFLE SQUAD","REC":"RECON MG","MBT":"TANK GUN","SCT":"RECON INFANTRY"}[aim.shooter]
+		var title: String = {"IFV":"IFV","INF":"RIFLE SQUAD","REC":"RECON MG","MBT":"TANK GUN","SCT":"RECON INFANTRY","HAT":"HEAVY AT"}[aim.shooter]
 		label(45,y+30,"%s    /    %s    /    %d–%d HEXES" % [title,source,aim.min_range,aim.max_range],14,CYAN)
 	if shot:
 		var target := game.label(shot.trace.finish)
@@ -1105,6 +1356,11 @@ func draw_aim_panel(game: Rules,y: float) -> void:
 		label(size.x-625,y+30,"SUPPRESSED RIFLES",14,MUTE)
 		label(size.x-625,y+56,"Infantry only    /    %d HP" % profile.infantry,16,PAPER)
 		label(size.x-625,y+82,"Firing signature  +%d" % profile.signature,16,CYAN)
+	elif aim.shooter=="IFV":
+		var ac: Dictionary = game.config.autocannon
+		label(size.x-625,y+30,"Autocannon    %d–%d hexes" % [ac.min_range,ac.max_range],16,CYAN)
+		label(size.x-625,y+55,"MG    %d–%d hexes" % [aim.gun.mg.min_range,aim.gun.mg.max_range],16,PAPER)
+		label(size.x-625,y+80,"PEN %d    /    Cap %d HP" % [ac.penetration,ac.cap],15,MUTE)
 	elif aim.shooter=="REC":
 		var mg: Dictionary = aim.gun.mg
 		label(size.x-625,y+30,"MACHINE GUN",14,MUTE)
@@ -1116,13 +1372,14 @@ func draw_aim_panel(game: Rules,y: float) -> void:
 		label(size.x-625,y+30,"Missile    %d–%d hexes" % [missile.min_range,missile.max_range],16,MUTE if aim.reloading else CYAN)
 		label(size.x-625,y+55,"Rifles       %d–%d   /   Infantry" % [rifles.min_range,rifles.max_range],16,PAPER)
 		label(size.x-625,y+80,"PEN %d    /    Cap %d HP" % [missile.penetration,missile.cap],15,MUTE)
-	elif aim.shooter=="INF":
-		var profiles: Array[Dictionary] = [game.config.squad.rifles,aim.gun.mg,game.config.squad.light_at]
+	elif aim.shooter in ["INF","HAT"]:
+		var squad: Dictionary = game.config.heavy_squad if aim.shooter=="HAT" else game.config.squad
+		var profiles: Array[Dictionary] = [squad.rifles,aim.gun.mg,squad.light_at]
 		for i in range(profiles.size()):
 			var profile := profiles[i]
 			var in_range: bool = not shot or (shot.distance>=profile.min_range and shot.distance<=profile.max_range)
 			var row := y+30+i*25
-			label(size.x-625,row,["Rifles","Machine gun","Light AT"][i],16,PAPER if in_range else MUTE)
+			label(size.x-625,row,["Rifles","Machine gun","AT gun" if aim.shooter=="HAT" else "Light AT"][i],16,PAPER if in_range else MUTE)
 			label(size.x-497,row,"%d–%d hexes" % [profile.min_range,profile.max_range],16,CYAN if in_range else MUTE)
 	else:
 		_pitch_gauge(aim,shot,size.x-529,y)
@@ -1151,7 +1408,7 @@ func draw_aim_panel(game: Rules,y: float) -> void:
 
 func _profile(trace: Terrain.Trace,x: float,y: float,w: float) -> void:
 	var base := y+85
-	var ceiling := 4+trace.eye
+	var ceiling := 4+maxf(trace.eye,trace.target_eye)
 	for part in trace.spans:
 		ceiling = maxf(ceiling,part.canopy)
 	var scale_y := 63.0/ceiling
@@ -1169,7 +1426,8 @@ func _profile(trace: Terrain.Trace,x: float,y: float,w: float) -> void:
 		if part.canopy>0:
 			var crown := base-scale_y*part.canopy
 			var dense: bool = host.game.cells[part.forest_hex].dense
-			var trees := Color("288167") if dense else Color("81aa4e")
+			var urban: bool = host.game.cells[part.forest_hex].ground=="buildings"
+			var trees := Color("daa561") if urban else Color("288167") if dense else Color("81aa4e")
 			if part.blocked:
 				trees = BAD
 			panel(left,crown,maxf(1,right-left-1),top-crown,Color(trees,0.36))
@@ -1177,7 +1435,10 @@ func _profile(trace: Terrain.Trace,x: float,y: float,w: float) -> void:
 			for i in range(count):
 				var cx := left+(i+0.5)*(right-left)/count
 				var points := PackedVector2Array([Vector2(cx-6,top),Vector2(cx,crown+2),Vector2(cx+6,top)])
-				draw_colored_polygon(points,trees)
+				if urban:
+					panel(cx-5,crown+3,10,maxf(0,top-crown-3),trees)
+				else:
+					draw_colored_polygon(points,trees)
 			draw_line(Vector2(left,crown),Vector2(right,crown),trees.lightened(0.35),2)
 		if part.hexes.size() == 2:
 			# The lower of two edge heights determines clearance by default.
@@ -1189,7 +1450,7 @@ func _profile(trace: Terrain.Trace,x: float,y: float,w: float) -> void:
 					panel(left,upper,right-left,top-upper,Color(CYAN,0.12))
 					draw_dashed_line(Vector2(left,upper),Vector2(right,upper),CYAN,1.5,6)
 	var a := Vector2(x,base-scale_y*(trace.spans.front().level+trace.eye))
-	var b := Vector2(x+w,base-scale_y*(trace.spans.back().level+trace.eye))
+	var b := Vector2(x+w,base-scale_y*(trace.spans.back().level+trace.target_eye))
 	_sight_ray(a,b,trace,2)
 
 func draw_sight_panel(game: Rules,y: float) -> void:
@@ -1211,7 +1472,7 @@ func draw_sight_panel(game: Rules,y: float) -> void:
 			ends += "  +  %d forest" % trace.light_extra
 		label(45,y+59,ends,17)
 		if trace.first_block and trace.first_block.obstacle==Terrain.Obstacle.DENSE:
-			label(45,y+87,"Dense forest at "+game.label(trace.first_block.forest_hex),21,BAD)
+			label(45,y+87,("Buildings at " if game.cells[trace.first_block.forest_hex].ground=="buildings" else "Dense forest at ")+game.label(trace.first_block.forest_hex),21,BAD)
 		elif trace.first_block:
 			var names := PackedStringArray()
 			for p in trace.first_block.hexes:
@@ -1227,7 +1488,7 @@ func draw_sight_panel(game: Rules,y: float) -> void:
 			if trace.over_canopy and not trace.light_extra and not trace.dense_count:
 				result = "Above canopy"
 			elif trace.dense_count:
-				result = "Through dense forest"
+				result = "Through dense cover"
 			label(45,y+87,"%s    %d / %d" % [result,trace.cost,trace.budget],21,LIME)
 		_profile(trace,433,y,size.x-860)
 	else:
@@ -1240,7 +1501,7 @@ func draw_sight_panel(game: Rules,y: float) -> void:
 	label(x+167,y+25,role,16,CYAN)
 	var stats := "Unlimited range" if base<0 else "%d vision" % base
 	if base>=0 and origin!=Rules.NONE:
-		var bonus := game.terrain.vision_range(origin,base)-base
+		var bonus := game.terrain.vision_range(origin,base,host.foot_observer())-base
 		if bonus:
 			stats += " + %d height" % bonus
 	label(x+167,y+47,stats,15,MUTE)
@@ -1291,7 +1552,10 @@ func draw_terrain(game: Rules,y: float,selected: int) -> void:
 		if p != Rules.NONE:
 			var ground := game.terrain.cells[p].ground
 			var table: Dictionary = game.terrain.preset.costs
-			panel(20,y-183,364,132,INK)
+			panel(20,y-219,364,168,INK)
+			label(35,y-193,"Cover   %d%% foot   /   %d%% vehicle" % [
+				game.terrain.cover(p,false),game.terrain.cover(p,true)],15,PAPER)
+			label(35,y-173,"Concealment   +%d" % game.terrain.concealment(p,game.config.detection),15,MUTE)
 			label(35,y-156,"ROAD ONLY" if ground=="bridge" else "OFF-ROAD",14,CYAN)
 			label(164,y-156,"ENTRY",14,MUTE)
 			label(247,y-156,"PER LEVEL ↑",14,MUTE)
@@ -1347,6 +1611,44 @@ func draw_online() -> void:
 	if not address.is_empty():
 		button(x+425,y+261,243,"Start host" if hosting else "Join game",true)
 
+func _draw_balance(link: Session) -> void:
+	panel(0,0,size.x,size.y,INK)
+	var x := size.x/2-385
+	var y := size.y/2-270
+	var start: int = host.balance_page*host.BALANCE_ROWS
+	var total := link.differences.size()
+	var stop := mini(start+host.BALANCE_ROWS,total)
+	label(x,y+33,"MATCH BALANCE",24,LIME)
+	label(x+581,y+33,"%d–%d of %d changes" % [start+1,stop,total],16,MUTE)
+	var prompt := "Waiting for the host to choose a complete set."
+	match link.review:
+		Session.Review.HOST: prompt = "Choose one complete set for both players."
+		Session.Review.WAIT: prompt = "Waiting for the guest to confirm."
+		Session.Review.CONFIRM: prompt = "Host declined your values. Use host values for this match and rematches?"
+	label(x,y+69,prompt,19,PAPER)
+	label(x,y+97,"The choice expires when you leave. Neither file will be changed.",16,MUTE)
+	label(x+12,y+143,"Setting",16,MUTE)
+	label(x+550,y+143,"Blue  /  host",16,CYAN,true)
+	label(x+696,y+143,"Red  /  guest",16,AMBER,true)
+	for i in range(start,stop):
+		var row := link.differences[i]
+		var line := y+171+29*(i-start)
+		if i%2==0:
+			panel(x,line-20,770,28,Color("1a2e33"))
+		label(x+12,line,row[0],17)
+		label(x+550,line,row[1],17,CYAN,true)
+		label(x+696,line,row[2],17,AMBER,true)
+	if start>0:
+		button(x,y+478,104,"Previous")
+	if stop<total:
+		button(x+114,y+478,88,"Next")
+	button(x+282,y+478,128,"Leave",false,"   Esc")
+	if link.review==Session.Review.HOST:
+		button(x+442,y+478,156,"Use host")
+		button(x+614,y+478,156,"Use guest")
+	elif link.review==Session.Review.CONFIRM:
+		button(x+570,y+478,200,"Accept host",true)
+
 func draw_connection() -> void:
 	var x := size.x/2-270
 	var y := size.y/2-130
@@ -1367,6 +1669,8 @@ func draw_connection() -> void:
 	if not link.failure.is_empty():
 		label(x+32,y+98,link.failure,21,BAD)
 		label(x+32,y+139,"Match fog settings and retry with a new invitation.",16,MUTE)
+		if host.report_count()>0:
+			button(x+190,y+186,164,"Report",false,"   F4")
 	elif link.seat == 0 and online:
 		label(x+32,y+91,"Waiting for Red   /   %d:%02d left to join" % [host.invite_seconds/60,host.invite_seconds%60],18,CYAN)
 		label(x+32,y+124,"Send the full invitation privately. Red uses Join Online.",16)
@@ -1397,12 +1701,15 @@ func draw_log(game: RefCounted) -> void:
 		label(x+14,119,"FULL VISIBILITY    /    REV %d" % game.revision,14,MUTE)
 	for i in range(count):
 		var event: Dictionary = game.events[game.events.size()-count+i]
+		if event.kind=="shell":
+			label(x+14,144+24*i,"%02d   " % event.turn+_shell_summary(game,event),15,AMBER)
+			continue
 		if event.kind=="hit":
 			var loss := "%d → %d HP" % [event.before,event.remaining] if event.remaining else "Destroyed"
 			var report := "%02d   %s at %s   /   %s" % [event.turn,game.units[event.id].code,game.label(event.pos),loss]
 			label(x+14,144+24*i,report,15,Field.TEAMS[event.team])
 			continue
-		if host.session.fog:
+		if host.session.fog or event.kind in Rules.TRANSPORT:
 			var line := fog_report(game,event)
 			label(x+14,144+24*i,"%02d   %s" % [event.turn,line],15,Field.TEAMS[event.team])
 			continue
@@ -1422,5 +1729,142 @@ func fog_report(game: Rules,event: Dictionary) -> String:
 		return side+" hidden action"
 	if event.kind=="turn":
 		return side+" turn"
-	var verb: String = {"purchased":" arrived at ","spotted":" spotted at ","lost":" lost at ","step":" moved to ","turned":" turned at "}[event.kind]
+	var verb: String = {"board":" boarded at ","unload":" unloaded at ","exit":" exited at ","purchased":" arrived at ","spotted":" spotted at ","lost":" lost at ","step":" moved to ","turned":" turned at "}[event.kind]
 	return game.units[event.id].code+verb+game.label(event.pos)
+
+func _draw_blast(game: Rules) -> void:
+	var dest: Vector2i = host.hover if host.sight_pin==Rules.NONE else host.sight_pin
+	hex(host.aim.origin,Color(CYAN,0.2),CYAN,3)
+	if not host.aim_check:
+		return
+	if host.aim_check.status!=Gun.Status.CLEAR:
+		hex(dest,Color(BAD,0.14),BAD,3)
+		return
+	for p: Vector2i in game.cells:
+		var distance := Rules.distance(p,dest)
+		if distance<=Gun.Shell.MAX_RADIUS:
+			var tone := BAD if distance==0 else AMBER
+			hex(p,Color(tone,0.38-0.12*distance),tone,3 if distance==0 else 1.5)
+	for victim in Gun.Shell.hits(game,dest):
+		var at := screen(victim.pos)
+		var unit := game.units[victim.id]
+		var friendly: bool = unit.team==game.team
+		var text := "%s  −%d" % [unit.code,victim.before-victim.remaining]
+		if victim.remaining==0:
+			text = unit.code+"  KO"
+		panel(at.x-36,at.y-11,72,22,INK)
+		label(at.x,at.y+5,text,14,BAD if friendly else LIME,true)
+
+func _shell_panel(game: Rules,aim: Gun,y: float) -> void:
+	var shot: Gun.Check = host.aim_check
+	var dest: Vector2i = host.hover if host.sight_pin==Rules.NONE else host.sight_pin
+	var he: Dictionary = game.config.howitzer
+	label(45,y+28,"HOWITZER    /    INDIRECT HE    /    %d–%d HEXES" % [aim.min_range,aim.max_range],15,CYAN)
+	var hint := "Click any hex in range to pin a target"
+	var detail := "Blind fire allowed. Friendly units take full damage."
+	var warning := false
+	if shot:
+		hint = "%s → %s    /    %d hexes" % [game.label(aim.origin),game.label(dest),shot.distance]
+		if shot.status!=Gun.Status.CLEAR:
+			detail = "Inside minimum range" if shot.distance<aim.min_range else "Beyond maximum range"
+			warning = true
+		else:
+			var hits := Gun.Shell.hits(game,dest)
+			var allies := 0
+			for victim in hits:
+				allies += int(game.units[victim.id].team==game.team)
+			warning = allies>0
+			detail = "%d known targets   /   %d friendly at risk" % [hits.size(),allies]
+	if aim.reloading:
+		detail = "Reloading until turn %d" % game.units[host.selected].primary_ready
+		warning = true
+	elif aim.planned:
+		detail = "Planned position   /   Confirm movement before firing"
+	label(45,y+56,hint,18)
+	label(45,y+86,detail,18,BAD if warning else PAPER)
+	var x := size.x-362
+	label(x-367,y+33,"BLAST    /    CENTER  ·  1 HEX  ·  2 HEXES",14,MUTE)
+	label(x-367,y+62,"%d%%     /     %d%%     /     %d%%" % [he.center,he.inner,he.outer],20,AMBER)
+	label(x-367,y+88,"Top armor   /   %d friendly turns to reload" % he.cooldown,15,MUTE)
+	if not aim.contacts.is_empty():
+		button(x,y+12,193,"Next target",false,"   Tab")
+	if host.fire_available():
+		button(x+205,y+12,132,"Fire",true,"   X")
+	if host.sight_pin!=Rules.NONE:
+		button(x,y+59,110,"Unpin")
+	label(x+126,y+86,"G or Esc to exit",15,MUTE)
+
+func _confirm_shell(game: Rules,order: Dictionary) -> void:
+	var x := size.x/2-320
+	var y := (size.y-108)/2-151
+	var allies := 0
+	var losses := 0
+	var enemy := 0
+	var command := false
+	for hit_info in Gun.Shell.hits(game,order.dest):
+		var unit := game.units[hit_info.id]
+		if unit.team==game.team:
+			allies += 1
+			if hit_info.remaining==0:
+				command = command or unit.code=="CMD"
+				losses += 1+int(game.passenger(hit_info.id)>=0)
+		else:
+			enemy += 1
+	panel(0,0,size.x,size.y,Color(0.02,0.06,0.07,0.48))
+	panel(x,y,640,302,INK)
+	panel(x,y,640,4,BAD if allies else AMBER)
+	label(x+28,y+39,"HOWITZER    /    INDIRECT HE    /    ENDS TURN",15,AMBER)
+	label(x+28,y+82,"Fire at "+game.label(order.dest)+"?",29)
+	label(x+28,y+119,"%d visible enemies in blast   /   %d friendly at risk" % [enemy,allies],19)
+	var warning := "Hidden enemies and blind hits stay unconfirmed." if host.showing_fog() else "No friendly units at risk."
+	if allies:
+		warning = "Friendly fire   /   %d destroyed" % losses
+		if command:
+			warning += "   /   Includes your command!"
+	label(x+28,y+157,warning,19,BAD if allies else MUTE)
+	label(x+28,y+197,"Gun ready on turn %d. Firing makes the gun easier to spot." % Gun.next_primary_turn(game,"SPG"),16,MUTE)
+	button(x+28,y+231,252,"Cancel shot",false,"    Esc")
+	button(x+298,y+231,314,"Confirm shot",true,"    Enter")
+
+func _shell_summary(game: Rules,shot: Dictionary) -> String:
+	var place := " at "+game.label(shot.pos) if shot.pos!=Rules.NONE else ""
+	return "HE%s   /   %d known hits" % [place,shot.hits.size()]
+
+func _shell_report(game: Rules,shot: Dictionary) -> void:
+	log_rect = Rect2(20,94,310,78)
+	draw_rect(log_rect,INK)
+	panel(20,94,4,78,AMBER)
+	label(39,122,"TURN %02d    /    ARTILLERY" % shot.turn,15,AMBER)
+	label(39,153,_shell_summary(game,shot),18)
+
+## Animation timing uses the recipient's trail alone. Never draw a line
+## across a gap in observed airspace, or extrapolate back to a hidden gun.
+func _draw_flight(game: Rules,shot: Dictionary) -> void:
+	if _flight_board!=game.get_instance_id() or _flight_turn!=shot.turn:
+		_flight_board = game.get_instance_id()
+		_flight_turn = shot.turn
+		_flight_start = Time.get_ticks_msec()
+	var elapsed := (Time.get_ticks_msec()-_flight_start)/1000.0
+	if elapsed>3.2:
+		return
+	var alpha := minf(1.0,3.2-elapsed)
+	var previous := Vector2.ZERO
+	var trail: Array = shot.trail
+	var progress := minf(elapsed/0.85,1.0)
+	for i in trail.size():
+		var t := float(i)/maxi(1,trail.size()-1)
+		if t>progress:
+			break
+		var at: Vector2 = host.cam.unproject_position(host.field.anchor(trail[i],0.5+12*t*(1-t)))
+		if i>0 and Rules.distance(trail[i-1],trail[i])==1:
+			draw_line(previous,at,Color(AMBER,alpha*(0.24+0.65*t)),2.5,true)
+		draw_circle(at,3.5 if progress-t<0.08 else 1.8,Color(AMBER,alpha))
+		previous = at
+	if progress>=1:
+		if shot.pos!=Rules.NONE:
+			hex(shot.pos,Color(AMBER,0.32*alpha),Color(AMBER,alpha),3)
+		for victim: Dictionary in shot.hits:
+			var at := screen(victim.pos)
+			var loss := "KO" if victim.remaining==0 else "−%d" % (victim.before-victim.remaining)
+			draw_circle(at,15,Color(INK,alpha))
+			label(at.x,at.y+5,loss,15,Color(BAD,alpha),true)

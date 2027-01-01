@@ -13,6 +13,7 @@ class Cell:
 	var ground := "open"
 	var level := 1
 	var dense := false
+	var tower := false
 	var road := false
 	var zone := ""
 	var spawn := -1
@@ -20,8 +21,12 @@ class Cell:
 
 	func paint(patch: Dictionary) -> void:
 		ground = patch.ground
+		tower = ground=="buildings" and patch.get("tower",false)
 		level = int(patch.level)
 		dense = ground=="forest" and patch.get("dense",false)
+
+	func screens() -> bool:
+		return ground in ["forest","buildings"]
 
 	func water() -> bool:
 		return ground in ["river","bridge","ford"]
@@ -132,6 +137,8 @@ func crossing_error(a: Vector2i,b: Vector2i,mobility: String) -> String:
 func describe(p: Vector2i) -> String:
 	var cell := cells[p]
 	var ground: String = "Dense forest" if cell.dense else GROUND[cell.ground]
+	if cell.tower:
+		ground = "Tower (+%d infantry)" % int(preset.sight.tower_levels)
 	var detail := "%s%s   /   %s %d" % [ground," + road" if cell.road else "",LEVELS[cell.level],cell.level]
 	if cell.zone!="":
 		detail += "   /   "+cell.zone+(" spawn" if cell.spawn>=0 else " zone")
@@ -158,6 +165,7 @@ class Trace:
 	var finish: Vector2i
 	var ticks: int
 	var eye: float
+	var target_eye: float
 	var spans: Array[Span] = []
 	var first_block: Span
 	var hit_fraction := 1.0 # Display only, after resolving obstruction.
@@ -251,47 +259,69 @@ func prepare_vision(max_base: int) -> void:
 		for r in range(maxi(-radius,-radius-q),mini(radius,radius-q)+1):
 			_geometry(Vector2i(q,r),true)
 
-func sightline(a: Vector2i,b: Vector2i,base_vision: int = -1) -> Trace:
-	return _trace(a,b,base_vision,base_vision>=0)
+func concealment(p: Vector2i,tuning: Dictionary) -> int:
+	var cell := cells[p]
+	if not cell.screens():
+		return 0
+	var amount := int(tuning.buildings if cell.ground=="buildings" else tuning.dense if cell.dense else tuning.light)
+	return maxi(0,amount-int(tuning.road_reduction)) if cell.road else amount
+
+func cover(p: Vector2i,vehicle: bool) -> int:
+	var cell := cells[p]
+	var rates: Dictionary = preset.cover
+	var table: Dictionary = rates.vehicle if vehicle else rates.infantry
+	var amount := int(table.get("dense" if cell.dense else cell.ground,0))
+	return maxi(0,amount-int(rates.road_reduction)) if cell.road else amount
+
+## Roofs affect sight and fire endpoints only. Movement and cover use the street.
+func elevation(p: Vector2i,foot: bool = false) -> int:
+	var cell := cells[p]
+	return cell.level+(int(preset.sight.tower_levels) if foot and cell.tower else 0)
+
+func sightline(a: Vector2i,b: Vector2i,base_vision: int = -1,foot: bool = false,target_foot: bool = false) -> Trace:
+	return _trace(a,b,base_vision,base_vision>=0,foot,target_foot)
 
 ## Direct fire checks ridges and dense canopy. A spotter can supply
 ## detection beyond the shooter's vision, so range belongs to the gun.
-func firing_line(a: Vector2i,b: Vector2i) -> Trace:
-	return _trace(a,b,-1,true)
+func firing_line(a: Vector2i,b: Vector2i,foot: bool = false,target_foot: bool = false) -> Trace:
+	return _trace(a,b,-1,true,foot,target_foot)
 
-func _trace(a: Vector2i,b: Vector2i,base_vision: int,forest: bool) -> Trace:
+func _trace(a: Vector2i,b: Vector2i,base_vision: int,forest: bool,foot: bool,target_foot: bool) -> Trace:
 	if not cells.has(a) or not cells.has(b):
 		return null
 	var trace := Trace.new()
 	trace.start = a
 	trace.finish = b
 	if base_vision >= 0:
-		trace.budget = vision_range(a,base_vision)
-	_scan(a,b,trace.budget,trace,forest)
+		trace.budget = vision_range(a,base_vision,foot)
+	_scan(a,b,trace.budget,trace,forest,foot,target_foot)
 	return trace
 
 static func _obstacle(cell: Cell,ray: int,ticks: int,canopy: int) -> Obstacle:
 	var ground := cell.level*100
 	if ray <= ground*ticks:
 		return Obstacle.GROUND
-	if cell.ground=="forest" and canopy > 0 and ray <= (ground+canopy)*ticks:
-		return Obstacle.DENSE if cell.dense else Obstacle.LIGHT
+	if cell.screens() and canopy > 0 and ray <= (ground+canopy)*ticks:
+		return Obstacle.DENSE if cell.dense or cell.ground=="buildings" else Obstacle.LIGHT
 	return Obstacle.CLEAR
 
 ## Use the same scan for the range overlay and detailed profile. Only
 ## the inspector needs a full list of spans beyond the first obstruction.
-func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool = true) -> bool:
+func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool = true,foot: bool = false,target_foot: bool = false) -> bool:
 	var path := _geometry(b-a)
 	var both := bool(preset.sight.edge_requires_both)
 	var eye := roundi(float(preset.sight.eye_height)*100)
 	var canopy := roundi(float(preset.sight.canopy_height)*100) if forest else 0
-	var slope := (cells[b].level-cells[a].level)*100
-	var origin := cells[a].level*100+eye
+	var start := elevation(a,foot)
+	var finish := elevation(b,target_foot)
+	var slope := (finish-start)*100
+	var origin := start*100+eye
 	var steps := distance(a,b)
 	var extra := 0
 	var dense := 0
 	if trace:
-		trace.eye = eye/100.0
+		trace.eye = eye/100.0+start-cells[a].level
+		trace.target_eye = eye/100.0+finish-cells[b].level
 		trace.ticks = path.ticks
 	for crossing in path.parts:
 		var endpoint := crossing.enter==0 or crossing.leave==path.ticks
@@ -341,7 +371,7 @@ func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool 
 		part.obstacle = effect
 		part.blocked = blocked
 		trace.spans.append(part)
-		if canopy>0 and cells[chosen].ground=="forest":
+		if canopy>0 and cells[chosen].screens():
 			part.canopy = cells[chosen].level+canopy/100.0
 			part.forest_hex = chosen
 			if not endpoint and effect==Obstacle.CLEAR:
@@ -359,17 +389,17 @@ func _scan(a: Vector2i,b: Vector2i,budget: int,trace: Trace = null,forest: bool 
 		return trace.visible()
 	return true
 
-func vision_range(p: Vector2i,base: int) -> int:
-	return base + maxi(0,cells[p].level-1)*int(preset.sight.bonus_per_level)
+func vision_range(p: Vector2i,base: int,foot: bool = false) -> int:
+	return base + maxi(0,elevation(p,foot)-1)*int(preset.sight.bonus_per_level)
 
 ## Geometric vision from a proposed or current origin. No occupant data
 ## enters this calculation. A visible hex alone cannot establish contact.
-func vision_from(p: Vector2i,base: int) -> Dictionary[Vector2i,bool]:
+func vision_from(p: Vector2i,base: int,foot: bool = false) -> Dictionary[Vector2i,bool]:
 	var result: Dictionary[Vector2i,bool] = {}
 	if not cells.has(p) or base < 0:
 		return result
-	var limit := vision_range(p,base)
+	var limit := vision_range(p,base,foot)
 	for dest: Vector2i in cells:
-		if distance(p,dest)<=limit and _scan(p,dest,limit):
+		if distance(p,dest)<=limit and _scan(p,dest,limit,null,true,foot):
 			result[dest] = true
 	return result
